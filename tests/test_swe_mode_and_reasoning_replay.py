@@ -394,3 +394,205 @@ async def test_v32_swe_stream_timeout_recovery(monkeypatch):
     assert len(events) == 1 and isinstance(events[0], StreamComplete)
     assert len(fake_sess._history) == 1  # strict alternation preserved (no duplicate user message)
     assert "Stream timeout:" in fake_sess._history[-1]["content"]
+
+
+def test_v33_deliverable_watchdog_fires_once_when_workspace_untouched(tmp_path, monkeypatch):
+    from anton.core.tools.swe_bash import AGENT_TIMEOUT_ENV, SweBashState
+
+    monkeypatch.setenv(AGENT_TIMEOUT_ENV, "900")
+
+    st = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st.reset_turn_pacing(started_monotonic=0.0)
+    # Commands alone never decide it: these used to read as "something was written".
+    for cmd in (
+        "ls -la 2>&1",
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        "make -n >/dev/null",
+        "cat /etc/os-release | grep -i ubuntu",
+    ):
+        st.record_bash_execution(cmd, 0, "ok")
+    assert st.workspace_write_seen is False
+
+    # Before 35% nothing is due, and no note appears.
+    assert st.deliverable_watchdog_due(now=200.0) is False
+    assert st.collect_pacing_notes(turn_rounds=4, now=200.0, started_monotonic=0.0) == []
+
+    # Past 35% the snapshot is consulted once; an untouched workspace gets one note
+    # naming the outputs the task asked for.
+    assert st.deliverable_watchdog_due(now=320.0) is True
+    notes = st.collect_pacing_notes(
+        turn_rounds=5, now=320.0, started_monotonic=0.0,
+        workspace_changed=False, required_outputs=["/app/model.xml"],
+    )
+    note = next(n for n in notes if "Deliverable watchdog" in n)
+    assert "`/app/model.xml`" in note
+    assert "only the files on disk count" in note
+    assert st.deliverable_watchdog_due(now=340.0) is False
+    again = st.collect_pacing_notes(
+        turn_rounds=6, now=340.0, started_monotonic=0.0, workspace_changed=False
+    )
+    assert not any("Deliverable watchdog" in n for n in again)
+
+    # Files already changed on disk: silent, and the state remembers it.
+    st2 = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st2.reset_turn_pacing(started_monotonic=0.0)
+    notes2 = st2.collect_pacing_notes(
+        turn_rounds=5, now=320.0, started_monotonic=0.0, workspace_changed=True
+    )
+    assert not any("Deliverable watchdog" in n for n in notes2)
+    assert st2.workspace_write_seen is True
+
+    # Could not look (no snapshot): silent rather than claim an empty workspace.
+    st3 = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st3.reset_turn_pacing(started_monotonic=0.0)
+    notes3 = st3.collect_pacing_notes(turn_rounds=5, now=320.0, started_monotonic=0.0)
+    assert not any("Deliverable watchdog" in n for n in notes3)
+
+    # An edit_file write outside scratch answers it without a scan.
+    st4 = SweBashState(cwd=tmp_path, initial_cwd=tmp_path)
+    st4.reset_turn_pacing(started_monotonic=0.0)
+    st4.record_file_edit("/tmp/scratch.py")
+    assert st4.deliverable_watchdog_due(now=320.0) is True
+    st4.record_file_edit(str(tmp_path / "model.xml"))
+    assert st4.deliverable_watchdog_due(now=320.0) is False
+
+    # Turn-scoped, like the rest of the pacing state.
+    st.reset_turn_pacing(started_monotonic=0.0)
+    assert st.deliverable_watchdog_checked is False
+    assert st.workspace_write_seen is False
+
+    # No budget, no watchdog.
+    monkeypatch.setenv(AGENT_TIMEOUT_ENV, "0")
+    assert st.deliverable_watchdog_due(now=10_000.0) is False
+
+
+def test_v33_workspace_guard_reports_deliverable_changes(tmp_path):
+    from anton.core.tools.swe_bash import SweWorkspaceGuard
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "model_ref.xml").write_text("<mujoco/>")
+    guard = SweWorkspaceGuard(
+        workspace=ws, base_dir=tmp_path / "qa_base", snap_dir=tmp_path / "qa_snap"
+    )
+    # No startup manifest yet: unknown, not "unchanged".
+    assert guard.has_deliverable_changes() is None
+    guard.capture_base()
+    assert guard.has_deliverable_changes() is False
+
+    # Running code leaves build noise; that is not a deliverable.
+    (ws / "__pycache__").mkdir()
+    (ws / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"\x00")
+    (ws / "helper.o").write_bytes(b"\x00")
+    (ws / ".anton").mkdir()
+    (ws / ".anton" / "state.json").write_text("{}")
+    assert guard.has_deliverable_changes() is False
+
+    (ws / "model.xml").write_text("<mujoco><option timestep='0.002'/></mujoco>")
+    assert guard.has_deliverable_changes() is True
+    guard.cleanup_all()
+
+
+def test_v33_self_kill_guard_covers_the_launcher_and_kill_pipelines():
+    from anton.core.tools.swe_bash import check_self_kill_guard
+
+    protected = {500, 400}
+    launcher = (
+        (
+            "bash -c printf '%s' '{\"input\": \"Rewrite analysis.R as /app/pystan_analysis.py\"}' "
+            "> /tmp/anton-request.json; python -m anton.cloud_turn"
+        ),
+        "bash",
+    )
+    common = {
+        "protected_pids": protected,
+        "self_cmdline": "/root/.local/share/uv/tools/anton-agent/bin/python -m anton.cloud_turn",
+        "self_comm": "python",
+        "ancestor_procs": {400: launcher},
+    }
+    ps_out = "  PID CMD\n  400 bash -c ... pystan_analysis.py ...\n  733 python3 /app/pystan_analysis.py\n"
+    seen: list[str] = []
+
+    def probe(pipeline: str) -> str:
+        seen.append(pipeline)
+        if "^python3" in pipeline:
+            return "733\n"
+        return ps_out if "ystan_analysis" in pipeline else ""
+
+    def guard(cmd: str) -> str | None:
+        return check_self_kill_guard(cmd, pid_probe=probe, **common)
+
+    # The DeepSeek rstan-to-pystan exit 137: the grep also matched the launcher shell.
+    blocked = guard("ps aux | grep '[p]ystan_analysis.py' | awk '{print $2}' | xargs -r kill -9")
+    assert blocked is not None and "PID 400" in blocked
+    assert seen[-1] == "ps aux | grep '[p]ystan_analysis.py' | awk '{print $2}'"
+    assert guard("kill -9 $(pgrep -f pystan_analysis.py)") is not None
+    assert guard("kill `pgrep -f pystan_analysis.py`") is not None
+    # pkill -f with a task-named script also reaches the launcher.
+    blocked = guard("pkill -9 -f pystan_analysis.py")
+    assert blocked is not None and "launched Anton" in blocked
+    assert guard("killall bash") is not None
+
+    # Anchored to the program the agent started: allowed.
+    assert guard("pkill -f '^python3 /app/pystan_analysis.py'") is None
+    assert guard("kill -9 $(pgrep -f '^python3 /app/pystan_analysis.py')") is None
+    # A pattern nothing protected matches, and plain kills of child PIDs: allowed.
+    assert guard("pkill -f my_server.py") is None
+    assert guard("kill -9 733") is None
+    # `killall` of an unrelated name: allowed (and no longer a NameError on `sys`).
+    assert guard("killall node") is None
+
+    # A producer that could write or run anything is never executed by the guard.
+    seen.clear()
+    assert guard("ps aux | grep \"$(touch /tmp/x)\" | xargs kill") is None
+    assert guard("cat /tmp/pids > /tmp/copy | xargs kill") is None
+    assert guard("ps aux | awk '{system(\"id\")}' | xargs kill") is None
+    assert seen == []
+
+
+def test_v33_named_deliverables_get_blind_qa_on_short_runs():
+    from anton.core.tools.swe_bash import should_run_swe_qa_breaker
+
+    short = {
+        "qa_runs": 0, "turn_rounds": 14, "elapsed_s": 200.0, "budget_s": 1800.0,
+        "has_prompt": True, "has_modified_files": True, "peak_prompt_tokens": 20_000,
+    }
+    # Unchanged default: a short, cheap run with no named outputs still skips.
+    assert should_run_swe_qa_breaker(**short) == (False, "below_min_complexity")
+    # The instruction named its output files, so complexity alone no longer gates QA.
+    assert should_run_swe_qa_breaker(**short, has_explicit_deliverables=True) == (True, "")
+
+    # Time gates still win over the new signal.
+    late = dict(short, elapsed_s=1500.0)
+    assert should_run_swe_qa_breaker(**late, has_explicit_deliverables=True) == (
+        False,
+        "elapsed_over_70pct",
+    )
+    thin = dict(short, elapsed_s=1700.0, budget_s=1800.0)
+    assert should_run_swe_qa_breaker(**thin, has_explicit_deliverables=True)[0] is False
+    assert should_run_swe_qa_breaker(
+        qa_runs=1, turn_rounds=14, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=True, has_explicit_deliverables=True,
+    ) == (False, "already_ran")
+    assert should_run_swe_qa_breaker(
+        qa_runs=0, turn_rounds=14, elapsed_s=200.0, budget_s=1800.0,
+        has_prompt=True, has_modified_files=False, has_explicit_deliverables=True,
+    ) == (False, "no_modified_files")
+
+
+def test_v33_contract_keeps_agent_on_the_stated_spec(tmp_path):
+    from anton.core.tools.swe_bash import (
+        build_swe_qa_system_prompt,
+        build_swe_system_prompt,
+    )
+
+    sys_prompt = build_swe_system_prompt(tmp_path)
+    # Reference implementation in the workspace is the contract, not a starting point.
+    assert "IS the contract" in sys_prompt
+    assert "a self-chosen metric is not the task's" in sys_prompt
+    # Literal wording beats the agent's own restatement of it.
+    assert "the instruction wins" in sys_prompt
+
+    qa_prompt = build_swe_qa_system_prompt()
+    assert "literal wording, not a paraphrase" in qa_prompt
+    assert "is a FAIL" in qa_prompt
