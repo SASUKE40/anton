@@ -49,7 +49,10 @@ SCRATCHPAD_TOOL = ToolDef(
     description=(
         "Run Python in a persistent scratchpad (variables/imports persist; reuse one name "
         "per task). Actions: `exec`, `view`, `dump`, `install`, `reset`, `remove`. Use "
-        "`print()` (10,000-char cap; use `read_text_file` for text files). Cells are kept "
+        "`print()`; output over 12,000 characters is cut to its first 6,000 and last 4,000 "
+        "(only its start when lines are very long), and `last_output` holds the whole text until "
+        "other output is cut: search it or print a slice before you rely on cut output. "
+        "Use `read_text_file` for text files. Cells are kept "
         "alive automatically (sleeps/blocking calls safe); pass "
         "`estimated_execution_time_seconds` (budget ~= 2x), `one_line_description`, and "
         "`packages` for extra PyPI libs (persists across resets). After a kill (if session "
@@ -97,12 +100,26 @@ SCRATCHPAD_TOOL = ToolDef(
     handler=handle_scratchpad,
 )
 
-# With internet research off the pad's web_search() only raises, so the
-# description doesn't offer it.
-NO_INTERNET_SCRATCHPAD_TOOL = replace(SCRATCHPAD_TOOL, description=cut_spans(
-    SCRATCHPAD_TOOL.description,
-    ("web_search(query), ", "sample(var)", ""),
-))
+def _without_web_search_description(text: str) -> str:
+    """``text`` (the scratchpad description) with web_search() left out."""
+    return cut_spans(
+        text,
+        ("web_search(query), ", "sample(var)", ""),
+    )
+
+
+# Without web_search() (zero data retention) the pad's helper only raises, so
+# the description doesn't offer it. Internet research stays on here.
+NO_WEB_SEARCH_SCRATCHPAD_TOOL = replace(
+    SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
+)
+
+# With internet research off the pad's web_search() only raises as well. This
+# is its own variant, so wording added for "no internet" never reaches a
+# zero-data-retention session, which still has internet access.
+NO_INTERNET_SCRATCHPAD_TOOL = replace(
+    SCRATCHPAD_TOOL, description=_without_web_search_description(SCRATCHPAD_TOOL.description)
+)
 
 
 
@@ -116,14 +133,19 @@ def _without_classify(tool: ToolDef) -> ToolDef:
 
 
 NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(SCRATCHPAD_TOOL)
+NO_WEB_SEARCH_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_WEB_SEARCH_SCRATCHPAD_TOOL)
 NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL = _without_classify(NO_INTERNET_SCRATCHPAD_TOOL)
 
 
-def scratchpad_tool(*, internet_research: bool = True, classify: bool = True) -> ToolDef:
-    """The scratchpad tool for a session with or without internet research and classify()."""
-    if internet_research:
-        return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
-    return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
+def scratchpad_tool(
+    *, internet_research: bool = True, classify: bool = True, web_search: bool = True
+) -> ToolDef:
+    """The scratchpad tool for a session with or without internet research, classify() and web_search()."""
+    if not internet_research:
+        return NO_INTERNET_SCRATCHPAD_TOOL if classify else NO_INTERNET_NO_CLASSIFY_SCRATCHPAD_TOOL
+    if not web_search:
+        return NO_WEB_SEARCH_SCRATCHPAD_TOOL if classify else NO_WEB_SEARCH_NO_CLASSIFY_SCRATCHPAD_TOOL
+    return SCRATCHPAD_TOOL if classify else NO_CLASSIFY_SCRATCHPAD_TOOL
 
 
 # The lean prompt (`lean_prompt` setting): every tool and schema stays, with these
@@ -141,11 +163,13 @@ LEAN_TOOL_DESCRIPTIONS = {
     "list_artifacts": "List workspace artifacts, newest first (`match` for full record).",
     "launch_backend": "Start/restart a hand-built backend (`build-fullstack-backend`; not needed after generate_artifact).",
     "edit_artifact": (
-        "Edit an existing artifact in place (restyle/relabel/filter/sort/chart, figure-verification "
-        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding)."
+        "Change an artifact’s layout or behavior (restyle/relabel/filter/sort/chart, figure-verification "
+        "note, bug/browser fix). Use instead of scratchpad or generate_artifact (unless rebuilding). "
+        "Rename with update_artifact(name=...). Not for data refreshes: use the `refresh-artifact-data` skill."
     ),
     "connect_new_datasource": "Save user-pasted credentials via known_variables; use via DS_<ENGINE>_<NAME>__<FIELD>.",
     "publish_or_preview": "Check/preview/publish an HTML artifact ('publish' publishes directly when asked).",
+    "run_command": "Run one shell command line; get stdout+stderr and exit code. Not interactive. Use the scratchpad for Python.",
     "create_skill_draft": "Claim a skill staging folder and write SKILL.md to skill_file (never project skills/).",
 }
 
@@ -168,8 +192,10 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                  + (", and launches fullstack backends" if fullstack else "") + ". Do not fetch its data first"
                  + (" or call create_artifact" if single else "") + ". Follow the instruction in its result.")
         if editor:
-            text += (" Pass an existing slug only to rebuild; for changes use edit_artifact." if single
-                     else " For changes to an existing artifact use edit_artifact.")
+            text += (" Pass an existing slug only to rebuild (a whole-page redesign); for page edits use "
+                     "edit_artifact." if single
+                     else " For page edits to an existing artifact use edit_artifact; a whole-page redesign "
+                     "rebuilds here.")
         return text
     if name == "create_artifact":
         direct = "fully specified" in tool["description"]
@@ -181,9 +207,9 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
                 + (" or build-fullstack-backend" if fullstack else "") + ".")
     if name == "update_artifact":
         if "port" in props:
-            return ("Change an artifact's metadata: its primary file, backend port, or the datasources its "
-                    "backend reads (required for a fullstack app whose backend uses DS_ variables).")
-        return "Change an artifact's metadata: its primary file, or the datasources it reads."
+            return ("Change an artifact's metadata: its name (to rename it), primary file, backend port, or the "
+                    "datasources its backend reads (required for a fullstack app whose backend uses DS_ variables).")
+        return "Change an artifact's metadata: its name (to rename it), primary file, or the datasources it reads."
     if name == "select_path" and "Two modes, chosen by what you pass" in tool["description"]:
         return ("Show the user a file picker and get back an absolute path. Call with just `prompt` and "
                 "`kind` (BROWSE) when the location is unknown or vague, instead of asking the user to type a "
@@ -198,17 +224,20 @@ def lean_tool_description(tool: dict, tools: dict[str, dict]) -> str | None:
     return LEAN_TOOL_DESCRIPTIONS.get(name)
 
 
-def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True) -> str:
+def lean_scratchpad_description(*, internet_research: bool = True, classify: bool = True,
+                                web_search: bool = True) -> str:
     """The scratchpad's short description for the lean prompt; it offers only the helpers the session has."""
     helpers = ["get_llm() (system=, messages=)",
                "agentic_loop(system=, user_message=, tools=, handle_tool=)"]
     if classify:
         helpers.append("classify/classify_yes_no")
-    if internet_research:
+    if internet_research and web_search:
         helpers.append("web_search(query)")
     helpers.append("sample(var)")
     text = (
-        "Persistent Python scratchpad (print cap 10k; set estimated_execution_time_seconds). "
+        "Persistent Python scratchpad (set estimated_execution_time_seconds). Printed output over "
+        "12,000 chars is cut to its first 6,000 and last 4,000 (only its start when lines are very long); "
+        "`last_output` holds all of it until other output is cut. "
         "Globals: " + ", ".join(helpers) + "."
     )
     if classify:
@@ -318,7 +347,9 @@ CREATE_ARTIFACT_TOOL = ToolDef(
 UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
     name="update_artifact",
     description=(
-        "Update artifact metadata (pass only changed fields): `primary` ('' clears), "
+        "Update artifact metadata (pass only changed fields): `name` (display name in the Artifacts "
+        "list and on shared links; the slug and link stay; to rename an artifact set this, editing "
+        "the page `<title>` does not rename it), `primary` ('' clears), "
         "`port` (fullstack TCP port), `datasources` (full list of `DS_*` vault slugs; "
         "`[]` clears), `display` (`inline`/`widget`/`card`; to keep or share a widget, set `inline`)."
     ),
@@ -326,6 +357,7 @@ UPDATE_ARTIFACT_METADATA_TOOL = ToolDef(
         "type": "object",
         "properties": {
             "slug": {"type": "string", "description": "Artifact slug."},
+            "name": {"type": "string", "description": "New display name (slug and link stay)."},
             "primary": {"type": "string", "description": "Entry-point path ('' clears)."},
             "port": {"type": "integer", "description": "Backend port."},
             "datasources": {
@@ -363,7 +395,10 @@ LIST_ARTIFACTS_TOOL = ToolDef(
             "match": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Slugs or ids to filter.",
+                "description": (
+                    "Slugs, ids or titles to filter (titles ignore case; a title names every artifact it "
+                    "could mean, so pick among them)."
+                ),
             },
         },
     },
@@ -462,7 +497,8 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                 "type": "string",
                 "description": (
                     "1-2 sentences covering only what they said or implied. Do not add "
-                    "features/styling (put brief corrections here with `user_request` unchanged)."
+                    "features/styling (put brief corrections here with `user_request` unchanged; "
+                    "a site's look the user pointed at goes in `style_reference`)."
                 ),
             },
             "known_data": {
@@ -488,6 +524,20 @@ GENERATE_ARTIFACT_TOOL = ToolDef(
                     "Only files the user actually provided (`.cowork/files/...`, "
                     "`.anton/uploads/...`) or `generate_image` outputs; paths outside "
                     "the workspace or under `.anton/` other than uploads/artifacts refused."
+                ),
+            },
+            "style_reference": {
+                "type": "string",
+                "description": (
+                    "Id from `capture_site_style` when the user wants the look of a site: its "
+                    "fonts, logo and CSS go to the builder. Pass it on every call of this build."
+                ),
+            },
+            "style": {
+                "type": "string",
+                "description": (
+                    "Catalog style slug the user picked on the style cards or named (\"make it Bauhaus\"). "
+                    "Omit to let the build choose."
                 ),
             },
         },
@@ -646,6 +696,30 @@ GENERATE_ARTIFACT_TOOL = _single_call(GENERATE_ARTIFACT_TOOL)
 STATIC_GENERATE_ARTIFACT_TOOL = _single_call(STATIC_GENERATE_ARTIFACT_TOOL)
 CREATE_ARTIFACT_TOOL = _registration_only(CREATE_ARTIFACT_TOOL)
 STATIC_CREATE_ARTIFACT_TOOL = _registration_only(STATIC_CREATE_ARTIFACT_TOOL)
+
+_NO_LAUNCH_AFTER_GENERATE = "\nDo NOT call `launch_backend`"
+
+
+def published_apps_generate_tool(tool: ToolDef) -> ToolDef:
+    """A fullstack `generate_artifact` variant where the user cannot open a backend the session
+    starts (`ChatSessionConfig.app_backends_reachable` is False): `launch_backend` is not offered
+    there, so no text names it, and the app reaches the user through its published preview."""
+    prompt = tool.prompt
+    if prompt and _NO_LAUNCH_AFTER_GENERATE in prompt:
+        prompt = cut_spans(prompt, (_NO_LAUNCH_AFTER_GENERATE, None, ""))
+    return replace(
+        tool,
+        description=cut_spans(
+            tool.description,
+            (
+                " launches and health-checks `/api/health` (do NOT call `launch_backend` afterwards)",
+                ".",
+                " checks that the backend answers `/api/health`; the user opens the app in the "
+                "artifact card's preview once it is published after the turn",
+            ),
+        ),
+        prompt=prompt,
+    )
 
 
 def without_display(tool: ToolDef) -> ToolDef:

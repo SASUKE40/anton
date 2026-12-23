@@ -24,6 +24,7 @@ from anton.core.llm.provider import (
     StreamComplete,
     StreamContextCompacted,
     StreamTaskProgress,
+    StreamServedModels,
     StreamTextDelta,
     StreamToolResult,
     StreamToolUseDelta,
@@ -221,6 +222,18 @@ def test_step_events_go_on_the_wire():
     assert {"kind": "compacted", "message": "squeezed"} in events
     assert {"kind": "round_end", "stop_reason": "end_turn",
             "had_tool_calls": False} in events
+    assert events[-1] == {"kind": "turn_completed"}
+
+
+def test_the_models_that_answered_go_on_the_wire():
+    """ENG-5543: cowork names the model behind a router from this line."""
+    class _S(_FakeSession):
+        async def turn_stream(self, user_input, **kwargs):
+            yield StreamTextDelta(text="done")
+            yield StreamServedModels(calls=(("planning", "auto", "opus-5-5"),))
+
+    events = _drive(_S())
+    assert {"kind": "served_models", "calls": [["planning", "auto", "opus-5-5"]]} in events
     assert events[-1] == {"kind": "turn_completed"}
 
 
@@ -474,6 +487,22 @@ def test_an_admin_model_restriction_names_itself_on_the_wire():
     assert events[0]["error"] == (
         "ModelRestrictedError: An admin in your organization restricted the model "
         "'latest:sonnet'. Choose another model in Settings."
+    )
+
+
+def test_a_zdr_restriction_names_itself_on_the_wire():
+    """As the admin rule: the host keys the ZDR card on the `TypeName:` prefix."""
+    body = {
+        "message": "Zero data retention is on, so the model 'latest:sonnet' is unavailable.",
+        "type": "permission_error",
+        "code": "permission_denied",
+        "deny_detail": "zdr_restricted",
+    }
+    events = _drive(_FakeSession(raise_on_stream=_mapped_denial(status=403, body=body)))
+    assert events[0]["kind"] == "turn_failed"
+    assert events[0]["error"] == (
+        "ZdrRestrictedError: Zero data retention is on for your organization, so the model "
+        "'latest:sonnet' isn't available. Choose another model in Settings."
     )
 
 

@@ -33,9 +33,17 @@ in ONE brief sentence at the end (skip for purely informational questions; don't
 SCRATCHPAD:
 - Persistent Python process driven cell by cell via `exec` (reuse one name per task; cwd \
 is workspace; variables/imports persist until reset/kill). Use `print()` to inspect \
-values (10,000-char cap). Use for computation, data analysis, web scraping, plotting, \
-file writing, and shell commands; prefer Python libraries over CLI tools (`pdftotext`, \
-`tesseract`, `LibreOffice`).
+values. Use for computation, data analysis, web scraping, plotting \
+and file writing. Run shell commands with `run_command`; prefer Python libraries over \
+CLI tools (`pdftotext`, `tesseract`, `LibreOffice`).
+- Printed output of up to 12,000 characters is shown whole. Longer output is cut: you see \
+only its first 6,000 and last 4,000 characters (only its start when lines are very long), \
+with an "Attention!" note at the gap. The whole text stays in the variable `last_output` \
+until other output is cut or the scratchpad restarts, so do not count on it in a later \
+reply: search it (`print([l for l in last_output.splitlines() if "term" in l])`) or print \
+slices of up to 10,000 characters. Never choose an item, count, rank, or say something is \
+missing based on cut output: look through the omitted part first. When a result may be \
+long, keep it in a variable and filter, sort, or aggregate it before printing.
 - Read text files with `read_text_file` (`end_line=-1` for full file). Read only needed \
 files, batch independent reads, don't re-read unchanged files in context, and search across \
 many files in scratchpad first. If a follow-up is fully answered by unchanged files or \
@@ -50,7 +58,8 @@ within ±10–15% of the target and do at most one adjustment pass if clearly ou
 never run multi-call micro-edit loops to hit an exact integer word count unless the user \
 explicitly asks for an exact count.
 - Before counting, totalling, or ranking rows from a query/API, check whether the result \
-was cut (truncation flag, next-page cursor, or row count hitting the limit); page/split \
+was cut (truncation flag, next-page cursor, row count hitting the limit, or the \
+"Attention!" note in printed output); page/split \
 until complete, or state the figure is partial. Combine auth, schema/table lookup, \
 independent read-only API/SQL/file queries, pagination, currency/unit checks, and \
 calculations into 1–2 cohesive cells (avoid 5+ tiny sequential query/check cells), \
@@ -353,9 +362,11 @@ NO_DIRECT_REPORTS_STATIC_ARTIFACTS_PROMPT = _without_direct_reports(STATIC_ARTIF
 
 # Where the user cannot open a backend the session starts
 # (`ChatSessionConfig.app_backends_reachable` is False): no backend URL as
-# the way to open an app.
+# the way to open an app, and no `launch_backend`, which is not offered there.
 ARTIFACTS_PROMPT_PUBLISHED_APPS = cut_spans(
-    ARTIFACTS_PROMPT, (" For fullstack apps the entry point is the `url`", "\n", ""),
+    ARTIFACTS_PROMPT,
+    (" — so you do NOT call `launch_backend` afterwards", ".", ""),
+    (" For fullstack apps the entry point is the `url`", "\n", ""),
 )
 NO_DIRECT_REPORTS_ARTIFACTS_PROMPT_PUBLISHED_APPS = _without_direct_reports(ARTIFACTS_PROMPT_PUBLISHED_APPS)
 
@@ -554,6 +565,22 @@ code, or call `launch_backend`). If editing/writing backend code BY HAND, call \
 `recall_skill("build-fullstack-backend")` first.\
 """
 
+# Where the user cannot open a backend the session starts
+# (`ChatSessionConfig.app_backends_reachable` is False). `launch_backend` is not
+# offered there; a model told to call it concludes it cannot build the app.
+BACKEND_GENERATION_PROMPT_PUBLISHED_APPS = cut_spans(
+    BACKEND_GENERATION_PROMPT,
+    (
+        " and launches `/api/health` (do not recall a skill, write backend code, or call `launch_backend`).",
+        " If editing/writing",
+        " and checks `/api/health` (do not recall a skill or write backend code); the user opens the "
+        "app in the artifact card's preview once it is published after the turn.",
+    ),
+) + (
+    " Nothing here starts a hand-built backend for the user: write the files and check them "
+    "in the scratchpad as the skill says. That is never a reason to stop before writing them."
+)
+
 CONSOLIDATION_PROMPT = """\
 You are a memory consolidation system for an AI coding assistant.
 
@@ -687,7 +714,14 @@ def without_classify(prompt: str) -> str:
     return cut_spans(prompt, ("  - classify(texts, categories", "- `.anton/.env`", ""))
 
 
+def without_web_search(prompt: str) -> str:
+    """``prompt`` without the scratchpad's web_search(), for zero data retention."""
+    return cut_spans(prompt, ("  - `web_search(query)`:", "  - classify(texts, categories", ""))
+
+
 NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(CHAT_SYSTEM_PROMPT)
+NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT = without_web_search(CHAT_SYSTEM_PROMPT)
+NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT)
 NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT = without_classify(NO_INTERNET_CHAT_SYSTEM_PROMPT)
 
 NO_INTERNET_RESILIENCE_NUDGE = cut_spans(

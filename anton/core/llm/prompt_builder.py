@@ -12,11 +12,13 @@ from anton.core.artifacts.live_data_guidance import (
 )
 
 from .identity import DeploymentIdentity, build_runtime_identity_section
+from .proactive import PROACTIVE_NEXT_STEPS
 from .prompts import (
     ARTIFACTS_PROMPT,
     ARTIFACTS_PROMPT_PUBLISHED_APPS,
     BASE_VISUALIZATIONS_PROMPT,
     BACKEND_GENERATION_PROMPT,
+    BACKEND_GENERATION_PROMPT_PUBLISHED_APPS,
     CHAT_SYSTEM_PROMPT,
     CONVERSATION_DISCIPLINE_ACT_FIRST,
     CONVERSATION_DISCIPLINE_ASK_FIRST,
@@ -29,6 +31,8 @@ from .prompts import (
     NO_INTERNET_CHAT_SYSTEM_PROMPT,
     NO_INTERNET_DATA_SOURCES,
     NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT,
+    NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT,
     STATIC_ARTIFACTS_PROMPT,
     VISUALIZATIONS_MARKDOWN_OUTPUT_FORMAT_PROMPT,
     VISUALIZATIONS_HTML_OUTPUT_FORMAT_PROMPT,
@@ -54,6 +58,16 @@ SESSION_CONTEXT_MARKER = "\n\n# SESSION CONTEXT (this project and conversation)\
 # lets MindsHub non-Claude models cache them cross-conversation inside
 # `instructions`, while Claude places its second cache breakpoint here.
 VOLATILE_CONTEXT_MARKER = "\n\n# CONVERSATION CONTEXT (current turn and workspace)\n"
+
+
+def with_session_context(static: str, *session: str) -> str:
+    """`static`, then `SESSION_CONTEXT_MARKER` and the non-empty `session`
+    parts, or `static` alone when there are none. The transports that split
+    at the marker cache the static part on its own, so it is shared by every
+    prompt with the same static text whatever follows the marker."""
+    tail = "\n\n".join(part for part in session if part)
+    return static + (SESSION_CONTEXT_MARKER + tail if tail else "")
+
 
 # Patterns for dynamic / per-workspace / per-conversation clauses inside a host
 # suffix (e.g. local project/artifact paths, attachments, working folders, live
@@ -202,6 +216,7 @@ WORKING
 - Connected data sources are listed under SESSION CONTEXT. Their credentials are environment variables named DS_<ENGINE>_<NAME>__<FIELD>; use them directly in code, never read ~/.anton/data_vault/ files, and never print a credential or a token response.
 - Project files are in the working directory. Read only what the task needs; for a long PDF, search its text for the terms you need instead of printing it.
 - Before you count, total or rank rows from a query or API, check whether the result was cut (a truncation flag, a next-page cursor, a row count equal to the limit). If it was, page or split the query until you have every row, or say the figure is partial.
+- Printed output over 12,000 characters is cut in the middle, with an "Attention!" note at the gap. The whole text is in the variable `last_output` until other output is cut or the scratchpad restarts: search it or print a slice before you choose an item, count, rank or say something is missing.
 - If a query or cell fails, read the error and change the approach. Do not repeat the same call. After two or three different attempts, say what failed.
 - When a listed skill matches the task, recall it before you start and follow it.
 - For a page, dashboard, chart or map, follow the ARTIFACTS section below.
@@ -420,6 +435,8 @@ class ChatSystemPromptBuilder:
         proactive_dashboards: bool,
         output_dir: str,
         act_first: bool = True,
+        proactive_mode: bool = False,
+        progress_context: str = "",
         tool_defs: list["ToolDef"] | None = None,
         memory_context: str = "",
         project_context: str = "",
@@ -434,6 +451,7 @@ class ChatSystemPromptBuilder:
         direct_reports: bool = True,
         internet_research: bool = True,
         classify: bool = True,
+        web_search: bool = True,
         reading_files_offered: bool = True,
         ui_locale_context: str = "",
         chart_blocks: bool = False,
@@ -448,13 +466,17 @@ class ChatSystemPromptBuilder:
         (`ChatSessionConfig.internet_research_enabled`) swaps the internet
         guidance for "use the connected data only" and leaves out the
         public-data-sources skill's line. ``classify`` False leaves out the
-        scratchpad's classify() and classify_yes_no(). ``ui_locale_context`` is
+        scratchpad's classify() and classify_yes_no(). ``web_search`` False
+        (zero data retention) leaves out the scratchpad's web_search(). ``ui_locale_context`` is
         the language line (`anton.core.llm.ui_locale.ui_locale_line`); empty
         adds nothing. ``chart_blocks`` True (`renders_chart_blocks` of the
         session's `inline_visuals`) teaches ```chartjs / ```mermaid blocks and inline
         artifacts, which only the Cowork chat draws.
         ``app_backends_reachable`` False (`ChatSessionConfig.app_backends_reachable`)
-        leaves out the instruction to hand out a running backend's URL."""
+        leaves out the instruction to hand out a running backend's URL.
+        ``proactive_mode`` (ENG-5349) adds the PROACTIVE NEXT STEPS rules to
+        the stable part; ``progress_context`` (`proactive.progress_line`) is
+        the per-turn WHERE THIS PERSON IS line, in the volatile tail."""
         direct_generation = any(getattr(tool, "name", "") == "generate_artifact"
                                 and "name" in tool.input_schema.get("properties", {})
                                 for tool in tool_defs or [])
@@ -530,8 +552,11 @@ class ChatSystemPromptBuilder:
                 prompt += "\n\n" + NO_INTERNET_DATA_SOURCES.strip()
             prompt += f"\n\n{artifacts_section}\n\n{visualizations_section}"
         else:
-            if internet_research:
+            if internet_research and web_search:
                 chat_prompt = CHAT_SYSTEM_PROMPT if classify else NO_CLASSIFY_CHAT_SYSTEM_PROMPT
+            elif internet_research:
+                chat_prompt = (NO_WEB_SEARCH_CHAT_SYSTEM_PROMPT if classify
+                               else NO_WEB_SEARCH_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
             else:
                 chat_prompt = (NO_INTERNET_CHAT_SYSTEM_PROMPT if classify
                                else NO_INTERNET_NO_CLASSIFY_CHAT_SYSTEM_PROMPT)
@@ -547,10 +572,15 @@ class ChatSystemPromptBuilder:
         # Geography must reach direct writes and repairs even without a skill store.
         prompt += "\n\n" + GEOGRAPHY_GUIDANCE
 
+        # Fixed for the session, so cache-stable like the discipline above.
+        if proactive_mode:
+            prompt += "\n\n" + PROACTIVE_NEXT_STEPS
+
         # Short pointer only — the full backend/fullstack contract lives in the
         # built-in `build-fullstack-backend` skill (recalled on demand).
         if fullstack_offered:
-            prompt += "\n\n" + BACKEND_GENERATION_PROMPT
+            prompt += "\n\n" + (BACKEND_GENERATION_PROMPT if app_backends_reachable
+                                else BACKEND_GENERATION_PROMPT_PUBLISHED_APPS)
 
         tool_prompts = self._build_tool_prompts_section(tool_defs)
         if tool_prompts:
@@ -621,6 +651,9 @@ class ChatSystemPromptBuilder:
         # change between turns, so it must never sit in the cached prefix.
         if workspace_context:
             volatile += workspace_context
+        # What the person has done so far (ENG-5349): changes between turns.
+        if progress_context:
+            volatile += progress_context
 
         if project_stable.strip() or volatile.strip():
             prompt += SESSION_CONTEXT_MARKER
@@ -639,4 +672,5 @@ __all__ = [
     "SystemPromptContext",
     "SESSION_CONTEXT_MARKER",
     "VOLATILE_CONTEXT_MARKER",
+    "with_session_context",
 ]

@@ -16,6 +16,8 @@ Mochi soft-passes a check nobody answered, anton does not.
   well-formed XML, and python-docx / openpyxl / python-pptx load it when they
   are installed. A document has no page to load, so for an edit that touched
   only documents this is the whole check.
+* :class:`BackendChecker`: a running app starts on the edited backend code, so
+  the browser checks after it load the page against that code.
 * :class:`RenderCheckChecker`: the render-check service (``POST /v1/check``),
   the headless Chromium that loads a page the way the app preview does. Static
   pages, in cowork-server and wherever ``ANTON_RENDER_CHECK_URL`` is set.
@@ -50,11 +52,13 @@ from anton.core.artifacts.live_data_guidance import data_service_in_page
 
 if TYPE_CHECKING:
     from anton.core.artifact_editor.workspace import ArtifactWorkspace
+    from anton.core.artifacts.backend_restart import AppBackend
     from anton.core.backends.sandbox import ReadPolicy
 
 __all__ = [
     "CheckResult",
     "Checker",
+    "BackendChecker",
     "ChainChecker",
     "ElectronChecker",
     "Finding",
@@ -96,7 +100,7 @@ class Finding:
 @dataclass
 class CheckResult:
     status: CheckStatus
-    channel: str  # "package" | "static" | "render" | "render-url" | "preview" | "electron"
+    channel: str  # "package" | "static" | "backend" | "render" | "render-url" | "preview" | "electron"
     findings: list[Finding] = field(default_factory=list)
     screenshot_b64: str | None = None
     ms: int = 0
@@ -409,6 +413,25 @@ class PackageChecker:
                            note="the edited document opens: valid package, well-formed parts")
 
 
+# ── running backend ───────────────────────────────────────────────────
+
+
+class BackendChecker:
+    """Restarts an app that does not run its edited backend code. Fails when it doesn't start."""
+
+    channel = "backend"
+
+    def __init__(self, backend: "AppBackend") -> None:
+        self._backend = backend
+
+    async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
+        started = time.monotonic()
+        error = await self._backend.sync()
+        if error is None:
+            return CheckResult("unverified", self.channel, ms=_ms(started))
+        return CheckResult("failed", self.channel, [Finding("backend_not_started", error)], ms=_ms(started))
+
+
 # ── render check (service) ────────────────────────────────────────────
 
 
@@ -581,6 +604,9 @@ class ElectronChecker:
 PreviewCheckFn = Callable[[str, float], Awaitable["dict | None"]]
 
 
+STAGED_PREVIEW_NOTE = "new artifact, visible after the turn"
+
+
 class PreviewChecker:
     """Asks the host to reload the user's open preview and report its errors.
 
@@ -592,13 +618,20 @@ class PreviewChecker:
 
     channel = "preview"
 
-    def __init__(self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0) -> None:
+    def __init__(
+        self, preview_checker: PreviewCheckFn, *, slug: str, timeout_s: float = 20.0, staged: bool = False,
+    ) -> None:
         self._ask = preview_checker
         self.slug = slug
         self.timeout_s = timeout_s
+        # A new artifact waits in the conversation's staging folder until the
+        # turn ends; the host cannot show it in a preview before then.
+        self.staged = staged
 
     async def check(self, ws: "ArtifactWorkspace", changed: list[str]) -> CheckResult:
         started = time.monotonic()
+        if self.staged:
+            return CheckResult("unverified", self.channel, note=STAGED_PREVIEW_NOTE, ms=_ms(started))
         try:
             answer = await asyncio.wait_for(self._ask(self.slug, self.timeout_s), self.timeout_s + 5)
         except TimeoutError:
@@ -635,7 +668,7 @@ class ChainChecker:
     a document and is otherwise silent (unverified, no note). A static failure ends the check (no browser needed to say a script does not
     parse). A browser channel that comes back unverified hands over to the next
     one; when none can vouch for the page the result is unverified, with every
-    reason in its note.
+    reason in its note. A backend that started hands over silently.
     """
 
     def __init__(self, checkers: Sequence[Checker]) -> None:
@@ -652,9 +685,11 @@ class ChainChecker:
         static_passed = False
         for checker in self.checkers:
             result = await checker.check(ws, changed)
-            last = result
             if result.status == "failed":
                 return result
+            if result.channel == "backend":
+                continue  # it started, which says nothing about the page
+            last = result
             if result.channel == "static":
                 static_passed = result.status == "passed"
                 continue
@@ -683,11 +718,14 @@ def select_checker(
     preview_checker: PreviewCheckFn | None = None,
     read_policy=None,
     live_app_address: Callable[[], Awaitable[str | None]] | None = None,
+    preview_staged: bool = False,
+    backend: "AppBackend | None" = None,
 ) -> ChainChecker:
     """The checks this environment can run for an artifact of ``kind``.
 
     * the document package check first (it answers only for edited documents);
     * static checks always;
+    * a running ``backend`` is restarted when its code changed;
     * a static page: the render-check service when configured, else the
       desktop's Electron when present and agent code is not sandboxed;
     * a fullstack app: the service's URL mode when it is configured and a
@@ -701,6 +739,8 @@ def select_checker(
     from anton.core.artifacts import html_lint, render_check
 
     chain: list[Checker] = [PackageChecker(), StaticChecker(cell_sandbox=cell_sandbox, read_policy=read_policy)]
+    if backend is not None:
+        chain.append(BackendChecker(backend))
     service = render_check.configured_url() is not None
     if kind in FULLSTACK_KINDS:
         if service and live_app_address is not None:
@@ -714,5 +754,5 @@ def select_checker(
         elif cell_sandbox is None and html_lint.discover_browser() is not None:
             chain.append(ElectronChecker(read_policy=read_policy))
     if preview_checker is not None and slug:
-        chain.append(PreviewChecker(preview_checker, slug=slug))
+        chain.append(PreviewChecker(preview_checker, slug=slug, staged=preview_staged))
     return ChainChecker(chain)
