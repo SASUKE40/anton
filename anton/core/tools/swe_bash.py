@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass, field
 import difflib
@@ -26,6 +27,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -88,6 +90,13 @@ NO_PROGRESS_SPIN_COOLDOWN = 8
 NO_PROGRESS_SPIN_MAX_NUDGES = 2
 NO_PROGRESS_HARD_FINALIZE_TRIGGER = 28
 CYCLIC_LOOP_MAX_NUDGES = 2
+
+# Deliverable-on-disk watchdog: when this much of the wall-clock budget is gone and the
+# workspace snapshot shows no file added or changed since the turn began, say so once. A
+# turn killed at the budget is graded on the workspace alone, so exploration that leaves
+# no artifact scores zero. Decided from the files on disk, not by parsing commands: a
+# `2>&1`, a `python3 - <<EOF` or a write to /dev/null says nothing about the workspace.
+EARLY_DELIVERABLE_FRACTION = 0.35
 
 # Legitimately 0-byte manifest/sentinel files exempted from empty_deliverable holds.
 _ALLOWED_EMPTY_FILENAMES = frozenset({
@@ -370,8 +379,12 @@ def _strip_heredoc_bodies(command: str) -> str:
     return "\n".join(kept)
 
 
-def _split_shell_segments(text: str) -> list[str]:
-    """Split a shell command string on unquoted `;`, `&&`, `||`, `|`, and newlines."""
+def _split_shell_segments(text: str, *, split_pipes: bool = True) -> list[str]:
+    """Split a shell command string on unquoted `;`, `&&`, `||`, `|`, and newlines.
+
+    With `split_pipes=False` a single `|` stays inside its segment, so each segment is a
+    whole pipeline; `_split_shell_segments(segment)` then yields its stages.
+    """
     segments: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -421,7 +434,7 @@ def _split_shell_segments(text: str) -> list[str]:
                     buf.clear()
                     i += 2
                     continue
-                if ch == "|":
+                if ch == "|" and split_pipes:
                     seg = "".join(buf).strip()
                     if seg:
                         segments.append(seg)
@@ -607,20 +620,129 @@ def _self_ancestor_pids() -> set[int]:
     return pids
 
 
-def _self_process_cmdline_and_comm() -> tuple[str, str]:
-    pid = os.getpid()
+def _proc_cmdline_and_comm(pid: int) -> tuple[str, str]:
     cmd = ""
     comm = ""
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         cmd = " ".join(part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part)
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):
         comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    return cmd, comm
+
+
+def _self_process_cmdline_and_comm() -> tuple[str, str]:
+    cmd, comm = _proc_cmdline_and_comm(os.getpid())
     if not cmd:
         cmd = " ".join(sys.argv)
     if not comm:
         comm = Path(sys.executable).name
     return cmd, comm
+
+
+# Stages a PID-producing pipeline may hold for the guard to run it ahead of the real command.
+_PID_PROBE_SAFE_BINS = frozenset({
+    "ps", "pgrep", "pidof", "grep", "egrep", "fgrep", "awk", "gawk", "mawk", "sed",
+    "cut", "head", "tail", "sort", "uniq", "tr", "cat", "echo", "printf", "wc",
+})
+_PID_PROBE_TIMEOUT_S = 3.0
+# GNU `-i`/`-l`/`-e` take their argument attached, so they are not listed here.
+_XARGS_OPTS_WITH_ARG = frozenset({"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"})
+_KILL_SUBST_RE = re.compile(r"""\bkill\s+(?:-[\w-]+\s+)*["']?(?:\$\(([^()]+)\)|`([^`]+)`)""")
+
+
+def _unquoted_text(segment: str) -> str:
+    """`segment` with the contents of quoted strings removed (quotes kept as markers).
+
+    Inside double quotes `$`, `(` and backticks are kept: substitution still runs there.
+    """
+    out: list[str] = []
+    quote = ""
+    escaped = False
+    for ch in segment:
+        if escaped:
+            escaped = False
+            if not quote:
+                out.append("_")
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+                out.append(ch)
+            elif quote == '"' and ch in ("$", "(", "`"):
+                out.append(ch)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _is_safe_pid_producer(pipeline: str) -> bool:
+    """True when every stage only reads process lists or filters text (no writes, no exec)."""
+    stages = _split_shell_segments(pipeline)
+    if not stages:
+        return False
+    for stage in stages:
+        bare = _unquoted_text(stage)
+        if any(tok in bare for tok in (">", "<", "$(", "`", "&")):
+            return False
+        base, args = _extract_segment_cmd_and_args(stage)
+        if base not in _PID_PROBE_SAFE_BINS:
+            return False
+        if base == "sed" and any(a.startswith("-i") or a == "--in-place" for a in args):
+            return False
+        if base in ("awk", "gawk", "mawk") and re.search(r"system\s*\(|\|\s*\"|>\s*\"|getline", stage):
+            return False
+    return True
+
+
+def _run_pid_producer(pipeline: str) -> str | None:
+    """Run a read-only PID-producing pipeline, returning its stdout (None on any failure)."""
+    try:
+        res = subprocess.run(
+            [_bash_executable(), "-c", pipeline],
+            capture_output=True,
+            text=True,
+            timeout=_PID_PROBE_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return res.stdout
+
+
+def _kill_pid_producers(statement: str) -> list[str]:
+    """Pipelines whose output becomes `kill` arguments: `... | xargs kill`, `kill $(...)`."""
+    producers: list[str] = [
+        (m.group(1) or m.group(2) or "").strip() for m in _KILL_SUBST_RE.finditer(statement)
+    ]
+    stages = _split_shell_segments(statement)
+    for idx, stage in enumerate(stages):
+        base, args = _extract_segment_cmd_and_args(stage)
+        if base == "xargs" and idx > 0:
+            skip_next = False
+            target = ""
+            for a in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in _XARGS_OPTS_WITH_ARG:
+                    skip_next = True
+                    continue
+                if a.startswith("-"):
+                    continue
+                target = os.path.basename(a)
+                break
+            if target == "kill":
+                producers.append(" | ".join(stages[:idx]))
+    return [p for p in producers if p]
 
 
 def check_self_kill_guard(
@@ -629,8 +751,17 @@ def check_self_kill_guard(
     protected_pids: set[int] | None = None,
     self_cmdline: str | None = None,
     self_comm: str | None = None,
+    ancestor_procs: dict[int, tuple[str, str]] | None = None,
+    pid_probe: Callable[[str], str | None] | None = None,
 ) -> str | None:
-    """Block `kill`/`pkill`/`killall` commands that would terminate Anton's own agent process."""
+    """Block `kill`/`pkill`/`killall` commands that would terminate Anton's own agent process.
+
+    Anton's ancestors count too: the shell that launched it usually carries the whole task
+    instruction on its command line, so `pkill -f <a script the task names>` or
+    `ps aux | grep <it> | awk '{print $2}' | xargs kill -9` reaches that shell and ends the
+    run with exit 137. Pipelines that feed `kill` are run first, when every stage is a
+    read-only process/text filter, and their PIDs checked against the protected set.
+    """
     stripped = _strip_heredoc_bodies(command)
     segments = _split_shell_segments(stripped)
     if not segments:
@@ -642,6 +773,32 @@ def check_self_kill_guard(
             self_cmdline = det_cmd
         if self_comm is None:
             self_comm = det_comm
+    if ancestor_procs is None:
+        own = os.getpid()
+        ancestor_procs = {
+            pid: _proc_cmdline_and_comm(pid) for pid in sorted(ancestors) if pid != own
+        }
+    probe = _run_pid_producer if pid_probe is None else pid_probe
+
+    for statement in _split_shell_segments(stripped, split_pipes=False):
+        if not re.search(r"\bkill\b", statement):
+            continue
+        for producer in _kill_pid_producers(statement):
+            if not _is_safe_pid_producer(producer):
+                continue
+            out = probe(producer)
+            if not out:
+                continue
+            hit = sorted({int(t) for t in re.findall(r"\b\d+\b", out)} & ancestors)
+            if hit:
+                who = ancestor_procs.get(hit[0], ("", ""))[0] or self_cmdline
+                return (
+                    f"Blocked: the PIDs piped into `kill` include Anton's own process tree "
+                    f"(PID {hit[0]}: `{who[:80]}`). A `grep`/`awk` pattern taken from the task "
+                    "also matches the agent's launcher, whose command line holds the task text. "
+                    "Kill the PID you saved when you started the process, or anchor the match to "
+                    "the program itself, e.g. `pgrep -f '^python3 /path/to/script.py'`."
+                )
 
     for seg in segments:
         base, args = _extract_segment_cmd_and_args(seg)
@@ -713,6 +870,7 @@ def check_self_kill_guard(
                         if rx.search(haystack) or (not exact and rx.search(self_comm)):
                             matched = True
                     except re.error:
+                        rx = None
                         if pat.lower() in haystack.lower():
                             matched = True
                 if matched:
@@ -721,6 +879,22 @@ def check_self_kill_guard(
                         "Target only your specific child script/service name (e.g. `pkill -f my_server.py`) "
                         "or kill its saved PID."
                     )
+                # The launcher shell holds the task text: a script name from the task matches it.
+                for anc_pid, (anc_cmd, anc_comm) in ancestor_procs.items():
+                    if base == "killall":
+                        anc_hit = bool(anc_comm) and pat == anc_comm
+                    elif rx is None:
+                        anc_hit = pat.lower() in (anc_cmd if use_full else anc_comm).lower()
+                    else:
+                        anc_hit = bool(rx.search(anc_cmd if use_full else anc_comm))
+                    if anc_hit:
+                        return (
+                            f"Blocked: `{base}` pattern {pat!r} also matches the process that launched "
+                            f"Anton (PID {anc_pid}: `{(anc_cmd or anc_comm)[:80]}`), whose command line "
+                            "holds the task text, so it would end this run. Anchor the pattern to the "
+                            "program you started, e.g. `pkill -f '^python3 /path/to/script.py'`, or "
+                            "kill the PID you saved when you started it."
+                        )
     return None
 
 
@@ -897,6 +1071,9 @@ class SweBashState:
     no_progress_nudge_count: int = 0
     last_no_progress_round: int = -100
     force_text_exit: bool = False
+    # Deliverable-on-disk watchdog (see EARLY_DELIVERABLE_FRACTION)
+    workspace_write_seen: bool = False
+    deliverable_watchdog_checked: bool = False
     # Working-memory checkpoints (R35/R65 under 75% clock)
     mem_checkpoints_emitted: set[int] = field(default_factory=set)
     # Fact-gate & prepare_finish trackers
@@ -943,6 +1120,8 @@ class SweBashState:
         self.no_progress_nudge_count = 0
         self.last_no_progress_round = -100
         self.force_text_exit = False
+        self.workspace_write_seen = False
+        self.deliverable_watchdog_checked = False
         self.mem_checkpoints_emitted.clear()
         self.last_bash_rc = None
         self.last_bash_command = ""
@@ -999,10 +1178,32 @@ class SweBashState:
             return
         self.has_unverified_edit = True
         self.rounds_since_progress = 0
+        self.workspace_write_seen = True
         if path and path not in self.unverified_edit_paths:
             self.unverified_edit_paths.append(path)
             if len(self.unverified_edit_paths) > 20:
                 self.unverified_edit_paths = self.unverified_edit_paths[-20:]
+
+    def deliverable_watchdog_due(
+        self, *, now: float | None = None, started_monotonic: float | None = None
+    ) -> bool:
+        """True once per turn when the watchdog needs the workspace snapshot consulted.
+
+        That is: the budget is known, EARLY_DELIVERABLE_FRACTION of it is gone, the check
+        has not run yet, and no `edit_file` write outside scratch has been seen (which
+        already answers it without a scan). The caller then diffs the workspace and passes
+        the answer to `collect_pacing_notes(workspace_changed=...)`.
+        """
+        if self.deliverable_watchdog_checked or self.workspace_write_seen:
+            return False
+        started = self.turn_started_monotonic
+        if started is None:
+            started = started_monotonic
+        budget_s = agent_timeout_seconds()
+        if budget_s <= 0.0 or started is None:
+            return False
+        cur_now = time.monotonic() if now is None else now
+        return (cur_now - started) >= EARLY_DELIVERABLE_FRACTION * budget_s
 
     def record_bash_exit(self, rc: int) -> None:
         self.last_bash_rc = rc
@@ -1092,8 +1293,16 @@ class SweBashState:
         now: float | None = None,
         started_monotonic: float | None = None,
         skip_streak_nudge: bool = False,
+        workspace_changed: bool | None = None,
+        required_outputs: Sequence[str] = (),
     ) -> list[str]:
-        """Return concise KV-cache-preserving pacing and loop-breaker notes for the tool-result footer."""
+        """Return concise KV-cache-preserving pacing and loop-breaker notes for the tool-result footer.
+
+        `workspace_changed` answers the deliverable watchdog (see `deliverable_watchdog_due`):
+        True or False from the workspace snapshot, None when it could not be checked, in which
+        case the watchdog stays silent rather than claim an empty workspace it did not see.
+        `required_outputs` names the instruction's output paths for that note, when known.
+        """
         cur_now = time.monotonic() if now is None else now
         if self.turn_started_monotonic is None:
             self.turn_started_monotonic = (
@@ -1158,6 +1367,30 @@ class SweBashState:
                     elapsed_s=round(elapsed, 1),
                     budget_s=round(budget_s, 1),
                 )
+
+            # Deliverable watchdog: checked once, at EARLY_DELIVERABLE_FRACTION of the budget.
+            if frac >= EARLY_DELIVERABLE_FRACTION and not self.deliverable_watchdog_checked:
+                self.deliverable_watchdog_checked = True
+                if workspace_changed is True:
+                    self.workspace_write_seen = True
+                if not self.workspace_write_seen and workspace_changed is False:
+                    named = [str(p) for p in required_outputs if str(p).strip()][:4]
+                    where = ", ".join(f"`{p}`" for p in named) if named else "the required output path(s)"
+                    notes.append(
+                        f"[Deliverable watchdog: {_format_duration(elapsed)} elapsed ({pct}% of "
+                        f"{_format_duration(budget_s)} limit) and no file in the workspace has been "
+                        "added or changed yet. If this turn hits the limit it is killed, and only the "
+                        "files on disk count — exploration, benchmarks and scratch files in /tmp are "
+                        f"lost. Write the simplest complete solution to {where} now, even a plain or "
+                        "unoptimized one, then keep improving it in place.]"
+                    )
+                    _log_pacing_event(
+                        "no_deliverable_yet",
+                        round=turn_rounds,
+                        elapsed_s=round(elapsed, 1),
+                        budget_s=round(budget_s, 1),
+                        named_outputs=len(named),
+                    )
 
         if not skip_streak_nudge and not self.wall_clock_90_emitted:
             if (
@@ -1671,7 +1904,8 @@ async def _execute_swe_bash_on_state(
             False,
         )
 
-    self_kill_block = check_self_kill_guard(command)
+    # Off the event loop: the guard may run a short read-only `ps | grep` producer.
+    self_kill_block = await asyncio.to_thread(check_self_kill_guard, command)
     if self_kill_block is not None:
         _log_pacing_event("self_kill_blocked", cmd=command.strip()[:80])
         return (
@@ -2936,6 +3170,18 @@ class SweWorkspaceGuard:
             "files": files,
         }
 
+    def has_deliverable_changes(self) -> bool | None:
+        """Whether any non-noise file was added or modified since `capture_base()`.
+
+        None when tracking is unavailable, so a caller can tell "nothing written" from
+        "could not look". Build noise (`.o`, `.pyc`, ...) and skipped dirs (`.anton`,
+        `__pycache__`, ...) do not count: they appear from merely running code.
+        """
+        if not self.enabled or self._base_manifest is None:
+            return None
+        info = self.diff_vs_base(max_listed=0, max_chars=0)
+        return bool(info.get("modified_paths"))
+
     def capture_base(self) -> dict[str, Any]:
         """Record fast startup manifest under `/tmp/.anton_qa_base`."""
         t0 = time.monotonic()
@@ -3658,6 +3904,7 @@ def should_run_swe_qa_breaker(
     has_prompt: bool,
     has_modified_files: bool = False,
     peak_prompt_tokens: int = 0,
+    has_explicit_deliverables: bool = False,
 ) -> tuple[bool, str]:
     if qa_runs >= QA_MAX_RUNS:
         return False, "already_ran"
@@ -3665,7 +3912,15 @@ def should_run_swe_qa_breaker(
         return False, "missing_prompt"
     if not has_modified_files:
         return False, "no_modified_files"
-    if turn_rounds < QA_MIN_TOOL_ROUNDS and peak_prompt_tokens < QA_MIN_PEAK_PROMPT_TOKENS:
+    # A short run is not a safe run when the instruction names its output files: that is
+    # exactly where a one-character miss of the stated format survives self-verification,
+    # because the same context wrote both the artifact and the check. Blind QA is cheap
+    # (one low tier pass), so complexity alone no longer gates it there.
+    if (
+        turn_rounds < QA_MIN_TOOL_ROUNDS
+        and peak_prompt_tokens < QA_MIN_PEAK_PROMPT_TOKENS
+        and not has_explicit_deliverables
+    ):
         return False, "below_min_complexity"
     if budget_s > 0.0 and elapsed_s is not None:
         if elapsed_s >= QA_MAX_ELAPSED_FRACTION * budget_s:
@@ -3701,7 +3956,14 @@ def build_swe_qa_system_prompt(max_rounds: int = QA_LOW_MAX_TOOL_ROUNDS) -> str:
         "verification script(s) under `/tmp/.anton_qa_test.*` checking exact requirements, edge "
         "cases, output paths, formats, schemas, numeric precision/tolerances, and boundary "
         "conditions against the workspace deliverables.\n"
-        "3. Confirm any failure reflects the exact wording of the original instruction (not an "
+        "3. Test the instruction's literal wording, not a paraphrase of it: quote the requirement "
+        "verbatim in your check and compare the artifact against those exact characters — exact "
+        "literal strings and punctuation, exact file and field names, exact flags, exact units and "
+        "scaling. A deliverable that satisfies a reasonable restatement of a requirement but not "
+        "the characters the instruction gives is a FAIL.\n"
+        "4. Where the instruction fixes a metric, formula, or reference implementation, check "
+        "against that one. Do not accept an alternative that scores better by some other measure.\n"
+        "5. Confirm any failure reflects the exact wording of the original instruction (not an "
         "invented requirement or a bug in your test script).\n\n"
         "FINAL LINE\n"
         "If any check fails (exit non-zero), report the exact failing command, violated "
@@ -3891,7 +4153,12 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "test output (`pytest -q --tb=short`).\n"
         "2. Verify actual conventions directly: Read existing workspace code, build configs, and sample "
         "inputs/outputs before coding — never assume default units, scaling, schemas, CLI flags, "
-        "ordering, or formats without checking them in the workspace.\n"
+        "ordering, or formats without checking them in the workspace. A reference implementation, "
+        "loader, model definition, or spec in the workspace IS the contract: reproduce its exact "
+        "pipeline rather than a variant of it. When the task states no quality metric, do not adopt "
+        "an alternative that scores better on data, a benchmark, or a criterion you introduced "
+        "yourself — a self-chosen metric is not the task's, and optimizing it moves the deliverable "
+        "away from the stated contract.\n"
         "3. Deliverable-on-disk first, then refine: Write a clean working end-to-end solution to the "
         "required final output path(s) early, verify it, and only then optimize or refine (keep a "
         "valid working deliverable on disk at all times).\n"
@@ -3909,7 +4176,12 @@ def build_swe_system_prompt(working_dir: Path | str) -> str:
         "temp directories, or root paths for hidden graders/solutions, and never fetch external benchmark "
         "solutions or fabricate outputs. Before concluding, test EVERY explicit and implicit requirement in a "
         "fresh invocation (paths, exit codes, schemas, precision/tolerances, edge cases, permissions) "
-        "and remove temporary workspace scratch files.\n\n"
+        "and remove temporary workspace scratch files.\n"
+        "7. Check against the instruction's own words: Re-read the requirement text before finishing and "
+        "test the artifact against the exact characters it gives — literal strings and punctuation, file "
+        "and field names, flags, units, scaling, orientation, normalization. Your `verify_command` and your "
+        "summary restate the task in your own words; where a restatement and the instruction differ, the "
+        "instruction wins. Quote the requirement, then show the artifact satisfying that quote.\n\n"
         "RESPONSE\n"
         "Once all requirements are implemented and verified, either call `prepare_finish(verify_command, summary)` "
         "to verify deliverables and conclude immediately, or reply directly in plain text with a concise final "
