@@ -19,7 +19,7 @@ import secrets
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, List, Literal, get_args
+from typing import TYPE_CHECKING, Any, List, Literal, get_args
 import os
 import uuid
 
@@ -31,7 +31,6 @@ from anton.core.tools.show_style_options import SHOW_STYLE_OPTIONS_TOOL, remembe
 from anton.core.backends.base import Cell, ScratchpadRuntimeFactory
 from anton.core.backends.local import local_scratchpad_runtime_factory
 from anton.core.backends.sandbox import CellSandbox, cell_sandbox_of
-from anton.core.backends.seatbelt import SeatbeltSandbox
 from anton.core.datasources.data_vault import DataVault
 from anton.core.idle_scratchpad import (
     IDLE_ROUNDS_BEFORE_WITHHOLD,
@@ -1212,6 +1211,19 @@ _CHECK_NOTE = "[Automatic completion check, not written by the user]"
 # How anton's notes open. "SYSTEM:" stays for histories saved before the notes were labelled.
 _NOTE_PREFIXES = ("SYSTEM:", _CHECK_NOTE, ANTON_NOTE)
 
+_SWE_ORIG_PROMPT_HEADER = "## Original Task Prompt (verbatim)"
+_SWE_ORIG_PROMPT_START = "<original_task_prompt>"
+_SWE_ORIG_PROMPT_END = "</original_task_prompt>"
+_SWE_ORIG_PROMPT_RE = re.compile(
+    r"(?:## Original Task Prompt \(verbatim\)\s*)?<original_task_prompt>.*?</original_task_prompt>\s*",
+    re.DOTALL,
+)
+
+
+def _strip_swe_original_prompt_block(text: str) -> str:
+    """Remove an embedded verbatim original-prompt block before re-summarization."""
+    return _SWE_ORIG_PROMPT_RE.sub("", text).strip()
+
 # Appended to the work-limit pauses: a turn stopped mid-search filled the gap with a guess.
 _NO_GUESS_AT_LIMIT = (
     "Report only what your tool results actually showed. If you have not found the "
@@ -1426,6 +1438,13 @@ _SOLVABILITY_CLAUSE = (
 # Tool rounds after a compaction before the next one, so a history that stays
 # large after compacting is not summarized again every round.
 _COMPACTION_COOLDOWN_ROUNDS = 15
+# Strictly SWE-mode periodic lossless pruning of old replayed reasoning blocks
+# on long runs. Normal runs (<100K prompt tokens) are never mutated so KV caches
+# and full interleaved CoT remain 100% intact.
+_SWE_COT_PRUNE_MIN_PROMPT_TOKENS = 100_000
+_SWE_COT_PRUNE_KEEP_RECENT_ASSISTANTS = 8
+_SWE_COT_PRUNE_COOLDOWN_ROUNDS = 16
+_SWE_COT_PRUNE_MIN_CHARS = 16_000
 # What a compaction keeps unsummarized, so a compacted history has a known size.
 _COMPACTION_RECENT_TOKENS = 30_000
 # A summarizer can miss its record once and succeed on the next try, so one
@@ -2024,10 +2043,6 @@ class ChatSessionConfig:
     # session, since the folders differ per person; a runtime factory that
     # cannot take it makes the session refuse to build.
     cell_sandbox: CellSandbox | None = None
-    # The macOS desktop's confinement for the same spawns (`seatbelt`). It
-    # turns no feature off, unlike `cell_sandbox`; a factory that cannot take
-    # it makes the session refuse to build.
-    seatbelt_sandbox: SeatbeltSandbox | None = None
     # Who launches live apps and where each launch is recorded. Set by a host
     # that runs live apps in app slots (`live_app_slots`); None launches none.
     live_app_host: LiveAppHost | None = None
@@ -2134,7 +2149,6 @@ class ChatSessionConfig:
     # connectors_total (ints), first_conversation (bool), plan (str). Read only
     # with `proactive_mode`; malformed fields are dropped.
     user_progress: dict | None = None
-    scheduled_run: bool = field(default=False, kw_only=True)
     tools: list[ToolDef] = field(default_factory=list)
     output_dir: str = ".anton/output"
     # Web tools — on by default. Each is independently resolved at session
@@ -2215,6 +2229,12 @@ class ChatSessionConfig:
     # True marks the turn as having some; the vault's own answer still counts.
     # None says nothing (ENG-5543 router header).
     has_datasources: bool | None = None
+    # Strictly gated headless SWE mini-bash mode (ANTON_SWE_MODE=1): replaces
+    # the Cowork prompt, scratchpad/artifact tools, and completion verifier with
+    # native bash + read_image and a concise SWE prompt. Off by default.
+    scheduled_run: bool = field(default=False, kw_only=True)
+    seatbelt_sandbox: Any = None
+    swe_mode: bool = False
 
 
 def _vault_has_connections(vault) -> bool | None:
@@ -2265,7 +2285,6 @@ class ChatSession:
         self._staging_leftover_stamps: dict = {}
         self._max_tool_rounds = s.max_tool_rounds
         self._max_continuations = s.max_continuations
-        self._scheduled_run = config.scheduled_run
         self._verify_min_tool_rounds = s.verify_min_tool_rounds
         # getattr: hosts may pass settings objects that predate these fields.
         self._jev_enabled = getattr(s, "verifier_jev", "on") == "on"
@@ -2399,6 +2418,24 @@ class ChatSession:
         self._mcp_sessions = list(config.mcp_sessions)
         self._extra_tools = config.tools
         self._tool_allowlist = config.tool_allowlist
+        self._scheduled_run = bool(config.scheduled_run)
+        self._swe_mode = bool(config.swe_mode)
+        if self._swe_mode:
+            from anton.core.tools.swe_bash import SWE_COMPACTION_MAX_TOKENS, SweBashState
+
+            self._swe_bash_state = SweBashState.create(
+                config.workspace.base if config.workspace else None
+            )
+            # In SWE mode on 1M-window models, avoid premature cache-busting
+            # compaction at 250K while keeping default Cowork untouched.
+            if (
+                self._context_compaction_max_tokens <= 0
+                or self._context_compaction_max_tokens == 250_000
+            ):
+                self._context_compaction_max_tokens = SWE_COMPACTION_MAX_TOKENS
+        else:
+            self._swe_bash_state = None
+        self._swe_original_task_prompt: str = ""
         # Deferred tool bundles: tools tagged with `unlock_skill`
         # are held here, keyed by skill label, and registered only when that
         # skill is recalled. Populated in `_build_tools`.
@@ -2605,7 +2642,6 @@ class ChatSession:
             data_vault=config.data_vault,
             workspace_env_overlay=config.workspace_env_overlay,
             cell_sandbox=config.cell_sandbox,
-            seatbelt_sandbox=config.seatbelt_sandbox,
             internet_research_enabled=config.internet_research_enabled,
             classify_enabled=self._classify_enabled,
             scratchpad_web_search_enabled=self._scratchpad_web_search_enabled,
@@ -2780,6 +2816,13 @@ class ChatSession:
         self._compaction_failures_this_turn = 0
         # Tool round of this turn's latest compaction attempt, None before one.
         self._last_compaction_round: int | None = None
+        self._swe_last_cot_prune_round: int | None = None
+        self._swe_cot_prune_count: int = 0
+        self._swe_fact_gate_holds: int = 0
+        self._swe_qa_runs: int = 0
+        self._swe_workspace_guard = None
+        self._swe_prepare_finish_summary: str | None = None
+        self._swe_peak_prompt_tokens: int = 0
         # Backends launched via the launch_backend tool. Keyed by
         # artifact slug; each entry holds the asyncio.subprocess.Process
         # plus its port. Reaped in close() so backend processes don't
@@ -3127,6 +3170,16 @@ class ChatSession:
         the error text; a generic scratchpad error (e.g. a SyntaxError) and
         every non-scratchpad tool keep the generic nudge.
         """
+        if tool_name == "bash":
+            from anton.core.tools.swe_bash import SWE_BASH_TIMEOUT_NUDGE
+
+            return SWE_BASH_TIMEOUT_NUDGE if reason == "timeout" else ""
+        if tool_name == "edit_file":
+            from anton.core.tools.swe_bash import SWE_EDIT_FILE_NUDGE
+
+            return SWE_EDIT_FILE_NUDGE
+        if tool_name == "prepare_finish":
+            return ""
         if tool_name != "scratchpad":
             return RESILIENCE_NUDGE
         low = result_text.lower()
@@ -3338,6 +3391,689 @@ class ChatSession:
             return [content]
         return []
 
+    @staticmethod
+    def _assistant_text_history_entry(
+        text: str, reasoning_content: str | None = None
+    ) -> dict:
+        """Build an assistant text history entry, keeping reasoning within the active turn."""
+        if text and reasoning_content:
+            return {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": reasoning_content},
+                    {"type": "text", "text": text},
+                ],
+            }
+        return {"role": "assistant", "content": text}
+
+    def _drop_prior_thinking(self) -> None:
+        """Strip unsigned ``thinking`` blocks and ``reasoning_content`` from prior turns in ``_history``."""
+        for i, msg in enumerate(self._history):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            updated = msg
+            if "reasoning_content" in updated:
+                updated = {k: v for k, v in updated.items() if k != "reasoning_content"}
+            content = updated.get("content")
+            if isinstance(content, list) and any(
+                isinstance(b, dict)
+                and b.get("type") == "thinking"
+                and not b.get("signature")
+                for b in content
+            ):
+                kept = [
+                    b
+                    for b in content
+                    if not (
+                        isinstance(b, dict)
+                        and b.get("type") == "thinking"
+                        and not b.get("signature")
+                    )
+                ]
+                if kept:
+                    updated = {**updated, "content": kept}
+            if updated is not msg:
+                self._history[i] = updated
+
+    def _maybe_prune_swe_reasoning(
+        self,
+        prompt_tokens: int,
+        *,
+        min_prompt_tokens: int = _SWE_COT_PRUNE_MIN_PROMPT_TOKENS,
+        keep_recent: int = _SWE_COT_PRUNE_KEEP_RECENT_ASSISTANTS,
+        cooldown_rounds: int = _SWE_COT_PRUNE_COOLDOWN_ROUNDS,
+        min_chars: int = _SWE_COT_PRUNE_MIN_CHARS,
+        ignore_cooldown: bool = False,
+    ) -> bool:
+        """Periodically strip old unsigned thinking/reasoning blocks in SWE mode.
+
+        Never mutates history on normal runs (<100K prompt tokens). When a long
+        SWE run reaches >=100K prompt tokens (with >=16-round cooldown), strips
+        ``thinking`` / ``reasoning_content`` from assistant messages older than
+        the most recent 8 assistant messages while preserving 100% of user
+        prompts, assistant text/tool_calls, tool_results, and the latest 8
+        rounds' full reasoning.
+        """
+        if not getattr(self, "_swe_mode", False):
+            return False
+        if prompt_tokens and prompt_tokens > getattr(self, "_swe_peak_prompt_tokens", 0):
+            self._swe_peak_prompt_tokens = int(prompt_tokens)
+        if prompt_tokens < min_prompt_tokens:
+            return False
+        turn_rounds = getattr(self, "_turn_tool_rounds", 0)
+        last_prune = getattr(self, "_swe_last_cot_prune_round", None)
+        if (
+            not ignore_cooldown
+            and last_prune is not None
+            and (turn_rounds - last_prune) < cooldown_rounds
+        ):
+            return False
+
+        assistant_indices = [
+            i
+            for i, msg in enumerate(self._history)
+            if isinstance(msg, dict) and msg.get("role") == "assistant"
+        ]
+        if len(assistant_indices) <= keep_recent:
+            return False
+
+        cutoff_indices = (
+            assistant_indices[:-keep_recent] if keep_recent > 0 else assistant_indices
+        )
+        updates: list[tuple[int, dict]] = []
+        stripped_chars = 0
+
+        for i in cutoff_indices:
+            msg = self._history[i]
+            updated = msg
+            msg_stripped = 0
+
+            if "reasoning_content" in updated:
+                rc = updated.get("reasoning_content")
+                if isinstance(rc, str):
+                    msg_stripped += len(rc)
+                updated = {k: v for k, v in updated.items() if k != "reasoning_content"}
+
+            content = updated.get("content")
+            if isinstance(content, list):
+                removable = [
+                    b
+                    for b in content
+                    if isinstance(b, dict)
+                    and b.get("type") == "thinking"
+                    and not b.get("signature")
+                ]
+                if removable:
+                    kept = [
+                        b
+                        for b in content
+                        if not (
+                            isinstance(b, dict)
+                            and b.get("type") == "thinking"
+                            and not b.get("signature")
+                        )
+                    ]
+                    if kept:
+                        for b in removable:
+                            thinking_text = b.get("thinking")
+                            if isinstance(thinking_text, str):
+                                msg_stripped += len(thinking_text)
+                        updated = {**updated, "content": kept}
+
+            if updated is not msg:
+                updates.append((i, updated))
+                stripped_chars += msg_stripped
+
+        if not updates or stripped_chars < min_chars:
+            return False
+
+        for i, updated in updates:
+            self._history[i] = updated
+
+        self._swe_last_cot_prune_round = turn_rounds
+        self._swe_cot_prune_count = getattr(self, "_swe_cot_prune_count", 0) + 1
+        if usage_log_enabled():
+            logging.getLogger("anton.usage").info(
+                "swe_cot_prune %s",
+                json.dumps(
+                    {
+                        "round": turn_rounds,
+                        "prompt_tokens": prompt_tokens,
+                        "stripped_messages": len(updates),
+                        "stripped_chars": stripped_chars,
+                        "kept_recent": keep_recent,
+                        "total_assistants": len(assistant_indices),
+                        "prune_count": self._swe_cot_prune_count,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        return True
+
+    def _extract_swe_original_task_prompt(self, turns: list[dict]) -> str:
+        """Capture and cache the full original user task prompt verbatim in SWE mode."""
+        if self._swe_original_task_prompt:
+            return self._swe_original_task_prompt
+        for msg in turns:
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                if content.lstrip().startswith(_COMPACTED_MARKER):
+                    m = re.search(
+                        rf"{re.escape(_SWE_ORIG_PROMPT_START)}\n(.*?)\n{re.escape(_SWE_ORIG_PROMPT_END)}",
+                        content,
+                        re.DOTALL,
+                    )
+                    if m:
+                        self._swe_original_task_prompt = m.group(1)
+                        return self._swe_original_task_prompt
+                    continue
+                if content.strip():
+                    self._swe_original_task_prompt = content
+                    return self._swe_original_task_prompt
+            elif isinstance(content, list):
+                text_parts = [
+                    str(b.get("text", ""))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+                ]
+                joined = "\n".join(text_parts).strip()
+                if joined and not joined.startswith(_COMPACTED_MARKER):
+                    self._swe_original_task_prompt = joined
+                    return self._swe_original_task_prompt
+        return ""
+
+    async def _ensure_swe_workspace_guard(self, user_message: str = ""):
+        """Lazily initialize startup workspace manifest tracking for SWE mode."""
+        if not getattr(self, "_swe_mode", False):
+            return None
+        guard = getattr(self, "_swe_workspace_guard", None)
+        if guard is not None:
+            return guard
+        from pathlib import Path as _Path
+        from anton.core.tools.swe_bash import SweWorkspaceGuard
+
+        state = getattr(self, "_swe_bash_state", None)
+        if state is not None:
+            base = state.initial_cwd
+        else:
+            ws_base = getattr(getattr(self, "_workspace", None), "base", None)
+            base = _Path(ws_base).resolve() if ws_base else _Path.cwd().resolve()
+        orig_prompt = (
+            user_message
+            or self._extract_swe_original_task_prompt(getattr(self, "_history", []))
+        )
+        guard = SweWorkspaceGuard(workspace=base, instruction=orig_prompt)
+        await asyncio.to_thread(guard.capture_base)
+        self._swe_workspace_guard = guard
+        return guard
+
+    def _cleanup_swe_workspace_guard(self) -> None:
+        """Remove temporary startup/candidate snapshot directories for SWE mode."""
+        guard = getattr(self, "_swe_workspace_guard", None)
+        if guard is not None:
+            self._swe_workspace_guard = None
+            with contextlib.suppress(Exception):
+                guard.cleanup_all()
+
+    async def _call_swe_qa_llm(
+        self,
+        *,
+        system: str,
+        messages: list[dict],
+        tools: list[dict],
+        max_tokens: int,
+        effort: str | None,
+        timeout_s: float | None = None,
+    ):
+        """Run one isolated streamed LLM call for blind QA with optional low-effort override + fallback."""
+        from anton.core.llm.client import ModelRoute, model_route
+        from anton.core.llm.provider import RequestRefusedError
+
+        same_model = getattr(self._llm, "planning_model", None)
+
+        async def _once(req_effort: str | None):
+            route = (
+                ModelRoute(model=same_model, effort=req_effort)
+                if isinstance(same_model, str) and same_model.strip() and req_effort
+                else None
+            )
+            response = None
+            with model_route(route):
+                stream = self._llm.plan_stream(
+                    system=system,
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                )
+                async with contextlib.aclosing(stream):
+                    if timeout_s is not None and timeout_s > 0.0:
+                        async with asyncio.timeout(timeout_s):
+                            async for event in stream:
+                                if isinstance(event, StreamComplete):
+                                    response = event.response
+                    else:
+                        async for event in stream:
+                            if isinstance(event, StreamComplete):
+                                response = event.response
+            return response
+
+        try:
+            return await _once(effort), False
+        except Exception as exc:
+            is_effort_refusal = (
+                effort is not None
+                and (
+                    (isinstance(exc, RequestRefusedError) and getattr(exc, "code", None) == "parameter_refused")
+                    or (
+                        getattr(exc, "status_code", None) == 400
+                        and "reasoning_effort" in str(exc).lower()
+                    )
+                )
+            )
+            if not is_effort_refusal:
+                raise
+            logger.info(
+                "swe_qa_breaker: provider refused reasoning_effort=%r; retrying with provider default",
+                effort,
+            )
+            return await _once(None), True
+
+    async def _run_swe_qa_breaker(
+        self,
+        *,
+        turn_rounds: int,
+        diff_info: dict,
+        elapsed_s: float | None,
+        budget_s: float,
+        via: str = "plain_stop",
+    ) -> str | None:
+        """Run an adaptive low/medium-effort blind execution-grounded QA sub-session (max 1 per turn)."""
+        from pathlib import Path as _Path
+        from anton.core.tools.swe_bash import (
+            QA_BASH_MAX_TIMEOUT_S,
+            SweBashState,
+            build_swe_qa_system_prompt,
+            build_swe_qa_user_prompt,
+            build_swe_qa_wakeup_message,
+            cleanup_qa_test_files,
+            compute_swe_qa_budget,
+            evaluate_swe_qa_wakeup,
+            is_qa_test_command,
+            log_swe_qa_event,
+            parse_swe_qa_verdict,
+            read_qa_test_snippets,
+            run_swe_bash_isolated,
+            select_swe_qa_tier,
+            should_run_swe_qa_breaker,
+            swe_qa_tools_schema,
+        )
+
+        orig_prompt = self._extract_swe_original_task_prompt(getattr(self, "_history", []))
+        has_mod = bool(diff_info.get("has_changes") or diff_info.get("modified_paths"))
+        peak_pt = int(getattr(self, "_swe_peak_prompt_tokens", 0) or 0)
+        should_run, skip_reason = should_run_swe_qa_breaker(
+            qa_runs=getattr(self, "_swe_qa_runs", 0),
+            turn_rounds=turn_rounds,
+            elapsed_s=elapsed_s,
+            budget_s=budget_s,
+            has_prompt=bool(orig_prompt.strip()),
+            has_modified_files=has_mod,
+            peak_prompt_tokens=peak_pt,
+        )
+        if not should_run:
+            log_swe_qa_event(
+                triggered=False,
+                via=via,
+                verdict="SKIPPED",
+                skip_reason=skip_reason,
+                woke_solver=False,
+                qa_rounds=0,
+                qa_bash_calls=0,
+                qa_duration_s=0.0,
+                qa_rc_fail=False,
+                restored_files=0,
+                turn_rounds=turn_rounds,
+                peak_prompt_tokens=peak_pt,
+            )
+            return None
+
+        guard = await self._ensure_swe_workspace_guard(orig_prompt)
+        if guard is None or not guard.enabled:
+            log_swe_qa_event(
+                triggered=False,
+                via=via,
+                verdict="SKIPPED",
+                skip_reason="workspace_guard_unavailable",
+                woke_solver=False,
+                qa_rounds=0,
+                qa_bash_calls=0,
+                qa_duration_s=0.0,
+                qa_rc_fail=False,
+                restored_files=0,
+            )
+            return None
+
+        tier_cfg = select_swe_qa_tier(
+            turn_rounds=turn_rounds,
+            peak_prompt_tokens=peak_pt,
+            elapsed_s=elapsed_s,
+            budget_s=budget_s,
+        )
+        qa_tier = str(tier_cfg["tier"])
+        qa_effort_requested = str(tier_cfg["effort"])
+        qa_max_tokens = int(tier_cfg["max_tokens"])
+        qa_max_rounds = int(tier_cfg["max_rounds"])
+        qa_budget_s = compute_swe_qa_budget(
+            elapsed_s or 0.0,
+            budget_s,
+            max_wall_clock_s=float(tier_cfg["max_wall_clock_s"]),
+            remaining_fraction=float(tier_cfg["remaining_fraction"]),
+        )
+
+        self._swe_qa_runs = getattr(self, "_swe_qa_runs", 0) + 1
+        qa_t0 = time.monotonic()
+        qa_deadline = qa_t0 + max(5.0, qa_budget_s)
+
+        snap_res = await asyncio.to_thread(guard.capture_candidate)
+        if not snap_res.get("ok"):
+            log_swe_qa_event(
+                triggered=False,
+                via=via,
+                qa_tier=qa_tier,
+                qa_effort=qa_effort_requested,
+                verdict="SKIPPED",
+                skip_reason="snapshot_failed",
+                woke_solver=False,
+                qa_rounds=0,
+                qa_bash_calls=0,
+                qa_duration_s=round(time.monotonic() - qa_t0, 2),
+                qa_rc_fail=False,
+                restored_files=0,
+            )
+            return None
+
+        qa_effort: str | None = qa_effort_requested
+        qa_effort_fallback = False
+        qa_tool_rounds = 0
+        qa_bash_calls = 0
+        any_rc_nonzero = False
+        last_test_rc: int | None = None
+        last_test_output = ""
+        exec_snippets: list[str] = []
+        raw_verdict = "INCONCLUSIVE"
+        report_text = ""
+        qa_error = ""
+        woke_solver = False
+        final_verdict = "INCONCLUSIVE"
+        qa_rc_fail = False
+        wakeup_msg: str | None = None
+
+        try:
+            main_state = getattr(self, "_swe_bash_state", None)
+            if main_state is not None:
+                main_cwd = main_state.current_cwd()
+            else:
+                ws_base = getattr(getattr(self, "_workspace", None), "base", None)
+                main_cwd = _Path(ws_base).resolve() if ws_base else _Path.cwd().resolve()
+
+            qa_system = build_swe_qa_system_prompt(max_rounds=qa_max_rounds)
+            qa_user = build_swe_qa_user_prompt(
+                original_task_prompt=orig_prompt,
+                workspace=main_cwd,
+                diff_summary=str(diff_info.get("summary_text") or "(no changed files recorded)"),
+            )
+            qa_messages: list[dict] = [{"role": "user", "content": qa_user}]
+            qa_tools = swe_qa_tools_schema()
+            qa_bash_state = SweBashState.create(main_cwd)
+            for _ in range(qa_max_rounds + 1):
+                remaining_s = qa_deadline - time.monotonic()
+                if remaining_s <= 5.0:
+                    raw_verdict = "TIMEOUT"
+                    break
+                try:
+                    resp, fell_back = await self._call_swe_qa_llm(
+                        system=qa_system,
+                        messages=qa_messages,
+                        tools=qa_tools,
+                        max_tokens=qa_max_tokens,
+                        effort=qa_effort,
+                        timeout_s=remaining_s,
+                    )
+                except TimeoutError:
+                    raw_verdict = "TIMEOUT"
+                    break
+                except Exception as exc:
+                    raw_verdict = "ERROR"
+                    qa_error = f"{type(exc).__name__}: {str(exc)[:240]}"
+                    break
+
+                if fell_back:
+                    qa_effort_fallback = True
+                    qa_effort = None
+
+                if resp is None:
+                    raw_verdict = "ERROR"
+                    qa_error = "empty_stream"
+                    break
+
+                if not resp.tool_calls:
+                    report_text = (resp.content or "").strip()
+                    raw_verdict = parse_swe_qa_verdict(report_text)
+                    break
+
+                if qa_tool_rounds >= qa_max_rounds:
+                    report_text = (resp.content or "").strip()
+                    parsed = parse_swe_qa_verdict(report_text)
+                    raw_verdict = parsed if parsed in ("PASS", "FAIL") else "MAX_ROUNDS"
+                    break
+
+                qa_tool_rounds += 1
+                self._ensure_replayable_calls(resp)
+                assistant_content: list[dict] = []
+                if resp.reasoning_content:
+                    assistant_content.append(
+                        {"type": "thinking", "thinking": resp.reasoning_content}
+                    )
+                if resp.content:
+                    assistant_content.append({"type": "text", "text": resp.content})
+                for tc in resp.tool_calls:
+                    assistant_content.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.input,
+                        }
+                    )
+                qa_messages.append({"role": "assistant", "content": assistant_content})
+
+                qa_tool_results: list[dict] = []
+                for tc in resp.tool_calls:
+                    damaged = damaged_tool_call_result(tc)
+                    if damaged is not None:
+                        qa_tool_results.append(
+                            {"type": "tool_result", "tool_use_id": tc.id, "content": damaged}
+                        )
+                        continue
+                    if tc.name != "bash":
+                        qa_tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tc.id,
+                                "content": f"Error: tool {tc.name!r} is unavailable in QA mode; use `bash` only.",
+                            }
+                        )
+                        continue
+                    rem_bash = qa_deadline - time.monotonic()
+                    if rem_bash < 5.0:
+                        res_text = "exit_code: 124 (QA wall-clock budget exhausted)"
+                        qa_tool_results.append(
+                            {"type": "tool_result", "tool_use_id": tc.id, "content": res_text}
+                        )
+                        continue
+                    eff_to = max(5, min(QA_BASH_MAX_TIMEOUT_S, int(rem_bash - 2.0)))
+                    cmd_str = str((tc.input or {}).get("command") or "") if isinstance(tc.input, dict) else ""
+                    rc, res_text, _ = await run_swe_bash_isolated(
+                        qa_bash_state,
+                        tc.input if isinstance(tc.input, dict) else {},
+                        max_timeout_s=eff_to,
+                    )
+                    qa_bash_calls += 1
+                    if rc != 0:
+                        any_rc_nonzero = True
+                    if is_qa_test_command(cmd_str):
+                        last_test_rc = rc
+                        last_test_output = res_text
+                    if rc != 0 or is_qa_test_command(cmd_str) or len(exec_snippets) < 2:
+                        sn_out = (
+                            res_text
+                            if len(res_text) <= 1_800
+                            else (res_text[:600] + "\n...\n" + res_text[-1_100:])
+                        )
+                        exec_snippets.append(f"$ {cmd_str[:280]}\n{sn_out}")
+                        if len(exec_snippets) > 4:
+                            exec_snippets = exec_snippets[-4:]
+                    qa_tool_results.append(
+                        {"type": "tool_result", "tool_use_id": tc.id, "content": res_text}
+                    )
+
+                if qa_tool_results:
+                    rem_after = max(0, int(round(qa_deadline - time.monotonic())))
+                    last_tr = qa_tool_results[-1]
+                    if qa_tool_rounds == qa_max_rounds - 1:
+                        last_tr["content"] = (
+                            f"{last_tr['content']}\n\n"
+                            f"[QA NOTICE: 1 bash round remaining ({rem_after}s left). "
+                            "Execute your adversarial test script now or emit your report ending with QA_RESULT: PASS or QA_RESULT: FAIL.]"
+                        )
+                    elif qa_tool_rounds >= qa_max_rounds:
+                        last_tr["content"] = (
+                            f"{last_tr['content']}\n\n"
+                            f"[QA NOTICE: Tool budget exhausted ({qa_max_rounds}/{qa_max_rounds}). "
+                            "Do not call tools; output your concise report ending with QA_RESULT: PASS or QA_RESULT: FAIL.]"
+                        )
+                qa_messages.append({"role": "user", "content": qa_tool_results})
+
+            woke_solver, final_verdict, qa_rc_fail = evaluate_swe_qa_wakeup(
+                raw_verdict=raw_verdict,
+                qa_bash_calls=qa_bash_calls,
+                any_rc_nonzero=any_rc_nonzero,
+                last_test_rc=last_test_rc,
+                last_test_output=last_test_output,
+                exec_snippets=exec_snippets,
+            )
+            if woke_solver:
+                test_excerpt = await asyncio.to_thread(read_qa_test_snippets)
+                wakeup_msg = build_swe_qa_wakeup_message(
+                    report_text=report_text,
+                    exec_snippets=exec_snippets,
+                    test_script_excerpt=test_excerpt,
+                    final_verdict=final_verdict,
+                )
+        finally:
+            restore_res: dict = {"restored_files": 0, "removed_files": 0, "errors": []}
+            with contextlib.suppress(Exception):
+                restore_res = await asyncio.to_thread(guard.restore_candidate)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(guard.cleanup_candidate)
+            removed_tests = 0
+            with contextlib.suppress(Exception):
+                removed_tests = await asyncio.to_thread(cleanup_qa_test_files)
+            log_swe_qa_event(
+                triggered=True,
+                via=via,
+                qa_tier=qa_tier,
+                verdict=final_verdict,
+                woke_solver=woke_solver,
+                qa_rounds=qa_tool_rounds,
+                qa_bash_calls=qa_bash_calls,
+                qa_duration_s=round(time.monotonic() - qa_t0, 2),
+                qa_rc_fail=qa_rc_fail,
+                qa_effort=qa_effort_requested,
+                qa_effort_fallback=qa_effort_fallback,
+                restored_files=restore_res.get("restored_files", 0),
+                removed_files=restore_res.get("removed_files", 0),
+                removed_test_files=removed_tests,
+                qa_error=qa_error or None,
+                turn_rounds=turn_rounds,
+                peak_prompt_tokens=peak_pt,
+            )
+
+        return wakeup_msg
+
+    async def _run_swe_pre_exit_gates(
+        self,
+        *,
+        reply: str,
+        turn_rounds: int,
+    ) -> str | None:
+        """Run zero-token deterministic fact checks followed by the fast blind QA breaker."""
+        if not getattr(self, "_swe_mode", False):
+            return None
+        from anton.core.tools.swe_bash import (
+            SWE_FACT_GATE_MAX_ELAPSED_FRACTION,
+            SWE_FACT_GATE_MAX_HOLDS,
+            agent_timeout_seconds,
+            format_swe_fact_gate_feedback,
+            log_swe_fact_gate_event,
+            run_swe_fact_gate,
+        )
+
+        budget_s = agent_timeout_seconds()
+        state = getattr(self, "_swe_bash_state", None)
+        started = getattr(state, "turn_started_monotonic", None)
+        if started is None:
+            started = getattr(self, "_turn_started_monotonic", None)
+        elapsed_s = max(0.0, time.monotonic() - started) if started is not None else None
+        frac = (elapsed_s / budget_s) if (budget_s > 0.0 and elapsed_s is not None) else 0.0
+
+        orig_prompt = self._extract_swe_original_task_prompt(getattr(self, "_history", []))
+        guard = await self._ensure_swe_workspace_guard(orig_prompt)
+        diff_info = (
+            await asyncio.to_thread(guard.diff_vs_base)
+            if guard is not None
+            else {"has_changes": False, "modified_paths": [], "summary_text": ""}
+        )
+
+        # Gate 1: Zero-token deterministic fact-based stop check (max 2 holds, disabled >=93% clock).
+        fact_holds = getattr(self, "_swe_fact_gate_holds", 0)
+        fact_disabled_clock = budget_s > 0.0 and frac >= SWE_FACT_GATE_MAX_ELAPSED_FRACTION
+        if state is not None and fact_holds < SWE_FACT_GATE_MAX_HOLDS and not fact_disabled_clock:
+            ws = state.initial_cwd
+            issues = await asyncio.to_thread(
+                run_swe_fact_gate,
+                instruction=orig_prompt,
+                workspace=ws,
+                state=state,
+                modified_paths=list(diff_info.get("modified_paths") or []),
+            )
+            if issues:
+                self._swe_fact_gate_holds = fact_holds + 1
+                log_swe_fact_gate_event(
+                    "hold",
+                    hold_num=self._swe_fact_gate_holds,
+                    issue_count=len(issues),
+                    issues=issues[:4],
+                    elapsed_s=round(elapsed_s, 1) if elapsed_s is not None else None,
+                )
+                return format_swe_fact_gate_feedback(issues)
+            log_swe_fact_gate_event(
+                "pass",
+                holds_used=fact_holds,
+                elapsed_s=round(elapsed_s, 1) if elapsed_s is not None else None,
+            )
+
+        # Gate 2: Adaptive low/medium execution-grounded blind QA breaker (max 1 trigger/turn).
+        return await self._run_swe_qa_breaker(
+            turn_rounds=turn_rounds,
+            diff_info=diff_info,
+            elapsed_s=elapsed_s,
+            budget_s=budget_s,
+            via="plain_stop",
+        )
+
     def _append_history(self, msg: dict) -> None:
         """Append `msg` to history, preserving role alternation.
 
@@ -3525,6 +4261,19 @@ class ChatSession:
         return bool(getattr(settings, "direct_reports", True))
 
     async def _build_system_prompt(self, user_message: str = "") -> str:
+        if getattr(self, "_swe_mode", False):
+            from anton.core.tools.swe_bash import build_swe_system_prompt
+
+            await self._settle_image_offer()
+            self._build_tools()
+            state = getattr(self, "_swe_bash_state", None)
+            base = (
+                state.initial_cwd
+                if state is not None
+                else (self._workspace.base if self._workspace is not None else os.getcwd())
+            )
+            return build_swe_system_prompt(base)
+
         import datetime as _dt
 
         # conversation_started — the task's creation time (self._started_at), a
@@ -3821,6 +4570,19 @@ class ChatSession:
                         self._register_tool_bundle(skill.label if skill else raw)
 
     def _build_core_tools(self) -> None:
+        if getattr(self, "_swe_mode", False):
+            from anton.core.tools.swe_bash import (
+                SWE_BASH_TOOL,
+                SWE_EDIT_FILE_TOOL,
+                SWE_PREPARE_FINISH_TOOL,
+            )
+
+            self.tool_registry.register_tool(SWE_BASH_TOOL)
+            self.tool_registry.register_tool(SWE_EDIT_FILE_TOOL)
+            self.tool_registry.register_tool(READ_IMAGE_TOOL)
+            self.tool_registry.register_tool(SWE_PREPARE_FINISH_TOOL)
+            return
+
         # Copy — SCRATCHPAD_TOOL is a module-level singleton; mutating its
         # .description in place would leak across every session/user sharing
         # this process instead of resetting per session.
@@ -4042,6 +4804,10 @@ class ChatSession:
         Re-checked at each turn's start (the catalogue read is cached), and the
         registry follows: the tool is added, swapped or withdrawn.
         """
+        if getattr(self, "_swe_mode", False):
+            self._image_offer = False
+            self._pad_image_offer = False
+            return
         if getattr(self, "_image_offer", None) is not None:
             return
         offered = pad_offered = False
@@ -4282,6 +5048,13 @@ class ChatSession:
         if new_old_len < 0.10 * (new_old_len + recent_len):
             return None
 
+        swe_mode = bool(getattr(self, "_swe_mode", False))
+        swe_original_prompt = (
+            self._extract_swe_original_task_prompt(old_turns)
+            if swe_mode
+            else ""
+        )
+
         # Serialize old turns. Pull out any prior compacted summary so we
         # UPDATE it in place rather than summarize a summary (which compounds
         # loss every compaction).
@@ -4292,7 +5065,11 @@ class ChatSession:
             content = msg.get("content", "")
             if isinstance(content, str):
                 if content.lstrip().startswith(_COMPACTED_MARKER):
-                    prior_summary = content
+                    prior_summary = (
+                        _strip_swe_original_prompt_block(content)
+                        if swe_mode
+                        else content
+                    )
                     continue
                 lines.append(f"[{role}]: {_clip_keep_cause(content, 2000)}")
             elif isinstance(content, list):
@@ -4493,15 +5270,28 @@ class ChatSession:
         # history, not a fresh instruction, and never resumes superseded/cancelled
         # work after a compaction (which Anton's auto-continue verifier would
         # otherwise be nudged to do).
-        summary_body = (
-            f"{_COMPACTED_MARKER}\n"
-            "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
-            "request. The most recent user message takes priority; if the user changed "
-            "direction, narrowed scope, or cancelled something, follow that and do NOT "
-            "resume superseded work described below. Do not repeat approaches already "
-            "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
-            f"{summary}"
-        )
+        if swe_mode and swe_original_prompt:
+            summary_body = (
+                f"{_COMPACTED_MARKER}\n"
+                "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
+                "request. The most recent user message takes priority; if the user changed "
+                "direction, narrowed scope, or cancelled something, follow that and do NOT "
+                "resume superseded work described below. Do not repeat approaches already "
+                "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
+                f"{_SWE_ORIG_PROMPT_HEADER}\n"
+                f"{_SWE_ORIG_PROMPT_START}\n{swe_original_prompt}\n{_SWE_ORIG_PROMPT_END}\n\n"
+                f"{summary}"
+            )
+        else:
+            summary_body = (
+                f"{_COMPACTED_MARKER}\n"
+                "Compacted record of earlier conversation, for REFERENCE ONLY — not a new "
+                "request. The most recent user message takes priority; if the user changed "
+                "direction, narrowed scope, or cancelled something, follow that and do NOT "
+                "resume superseded work described below. Do not repeat approaches already "
+                "recorded under Completed, Blocked, or Failed / Ruled Out; work on what is under Remaining.\n\n"
+                f"{summary}"
+            )
         summary_msg = {"role": "user", "content": summary_body}
 
         # `compacted_count` indexes the CURRENT history, which an earlier
@@ -4838,6 +5628,11 @@ class ChatSession:
         """
         if len(self._history) <= keep:
             return
+        swe_original_prompt = (
+            self._extract_swe_original_task_prompt(self._history)
+            if getattr(self, "_swe_mode", False)
+            else ""
+        )
         tail = list(self._history[-keep:])
 
         # Strip a leading user message's tool_result blocks: their tool_use
@@ -4873,9 +5668,16 @@ class ChatSession:
         unstubbed_last = tail[-1] if tail else None
         tail = _stub_largest_results(messages=tail, model=self._llm.planning_model)
 
+        placeholder_content = "[Earlier conversation was truncated due to persistent context overflow.]"
+        if swe_original_prompt:
+            placeholder_content = (
+                f"{placeholder_content}\n\n"
+                f"{_SWE_ORIG_PROMPT_HEADER}\n"
+                f"{_SWE_ORIG_PROMPT_START}\n{swe_original_prompt}\n{_SWE_ORIG_PROMPT_END}"
+            )
         placeholder = {
             "role": "user",
-            "content": "[Earlier conversation was truncated due to persistent context overflow.]",
+            "content": placeholder_content,
         }
         separator = {"role": "assistant", "content": "Understood."}
         # If the tail starts with assistant, the separator above would
@@ -6198,6 +7000,65 @@ class ChatSession:
             self._confirm_user_inputs_read(event)
             yield event
 
+    async def _swe_plan_stream_with_deadline(
+        self,
+        *,
+        system: str,
+        tools: list[dict] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Wrap `plan_stream_with_recovery` with a per-call SWE deadline so a stalled stream cannot burn a full task."""
+        if not getattr(self, "_swe_mode", False):
+            async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+                yield event
+            return
+
+        from anton.core.tools.swe_bash import (
+            SWE_STREAM_MAX_RECOVERIES,
+            _log_pacing_event,
+            agent_timeout_seconds,
+            compute_swe_stream_call_timeout,
+        )
+
+        budget_s = agent_timeout_seconds()
+        started = getattr(self, "_turn_started_monotonic", None)
+        recoveries_used = int(getattr(self, "_swe_stream_timeout_recoveries", 0) or 0)
+
+        while True:
+            elapsed_s = max(0.0, time.monotonic() - started) if started is not None else None
+            cap_s = compute_swe_stream_call_timeout(elapsed_s=elapsed_s, budget_s=budget_s)
+            completed = False
+            try:
+                async with asyncio.timeout(cap_s):
+                    async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+                        if isinstance(event, StreamComplete):
+                            completed = True
+                        yield event
+                return
+            except TimeoutError:
+                if completed:
+                    return
+                recoveries_used += 1
+                self._swe_stream_timeout_recoveries = recoveries_used
+                _log_pacing_event(
+                    "llm_stream_timeout",
+                    round=int(getattr(self, "_turn_tool_rounds", 0) or 0),
+                    cap_s=round(cap_s, 1),
+                    recovery=recoveries_used,
+                )
+                if recoveries_used > SWE_STREAM_MAX_RECOVERIES:
+                    raise
+                note = (
+                    "\n\n[Stream timeout: your previous response exceeded the per-call time limit "
+                    f"({int(round(cap_s))}s) without completing. Keep thinking concise and immediately "
+                    "emit your next concrete bash or edit_file call.]"
+                )
+                if self._history and self._history[-1].get("role") == "user":
+                    last_content = self._history[-1].get("content")
+                    if isinstance(last_content, str):
+                        self._history[-1]["content"] = last_content + note
+                    elif isinstance(last_content, list):
+                        self._history[-1]["content"] = [*last_content, {"type": "text", "text": note}]
+
     def _book_content_filter(self, event: StreamEvent) -> None:
         """Note a call the provider's content filter stopped, so the turn ends naming it."""
         if (
@@ -6826,6 +7687,10 @@ class ChatSession:
             user_input if isinstance(user_input, str)
             else "\n".join(block.get("text", "") for block in user_input if block.get("type") == "text")
         )
+        # Clear ephemeral reasoning blocks from earlier completed user turns
+        # before opening a new turn (interleaved thinking stays intact across
+        # all tool rounds of the active turn, preserving prefix caching).
+        self._drop_prior_thinking()
         # The user's own words this turn, recorded as the turn starts: the
         # computer tool's link check compares links against them. Never read
         # back from history, where notices and summaries also sit.
@@ -6884,10 +7749,22 @@ class ChatSession:
         self._compacted_this_turn = False
         self._compaction_failures_this_turn = 0
         self._last_compaction_round = None
+        self._swe_last_cot_prune_round = None
+        self._swe_cot_prune_count = 0
+        self._swe_fact_gate_holds = 0
+        self._swe_qa_runs = 0
+        self._swe_prepare_finish_summary = None
+        self._swe_peak_prompt_tokens = 0
+        self._cleanup_swe_workspace_guard()
         self._turn_continuations = 0
         self._time_limit_continued_s = 0
         self._time_limit_resumed = False
         self._turn_started_monotonic = time.monotonic()
+        if getattr(self, "_swe_mode", False):
+            if user_msg_str and not self._swe_original_task_prompt:
+                self._swe_original_task_prompt = user_msg_str
+            if self._swe_bash_state is not None:
+                self._swe_bash_state.reset_turn_pacing(self._turn_started_monotonic)
         self._turn_steps = []
         self._finish_authorized = None
         self._limits_passed_by_message = set()
@@ -7531,6 +8408,8 @@ class ChatSession:
                 pass
             with contextlib.suppress(ValueError):
                 disarm_turn_images(_images_token)
+            if getattr(self, "_swe_mode", False):
+                self._cleanup_swe_workspace_guard()
             if self._active_explainability is not None:
                 self._active_explainability.finalize(
                     "".join(assistant_text_parts)[:2000]
@@ -7797,6 +8676,10 @@ class ChatSession:
             or (cap > 0 and usage.context_tokens >= cap)
         ):
             return
+        if getattr(self, "_swe_mode", False) and self._maybe_prune_swe_reasoning(
+            usage.context_tokens, ignore_cooldown=True
+        ):
+            return
         compacted = await self._summarize_history()
         self._compact_scratchpads()
         self._last_compaction_round = self._turn_tool_rounds
@@ -7812,13 +8695,18 @@ class ChatSession:
         self, user_message: str = ""
     ) -> AsyncIterator[StreamEvent]:
         """Stream one LLM call, handle tool loops, yield all events."""
+        if getattr(self, "_swe_mode", False):
+            self._swe_stream_timeout_recoveries = 0
+            if user_message and not self._swe_original_task_prompt:
+                self._swe_original_task_prompt = user_message
+            await self._ensure_swe_workspace_guard(user_message)
         await self._settle_image_offer()
         tools = self._build_tools()
         system = await self._build_system_prompt(user_message)
 
         response: StreamComplete | None = None
 
-        async for event in self.plan_stream_with_recovery(system=system, tools=tools):
+        async for event in self._swe_plan_stream_with_deadline(system=system, tools=tools):
             yield event
             if isinstance(event, StreamComplete):
                 response = event
@@ -7895,6 +8783,10 @@ class ChatSession:
                 # Only the last round's refusals count: an earlier one was asked
                 # about by the per-round check, or the turn ran on past it.
                 _time_limit_refused_calls = False
+                if getattr(self, "_swe_mode", False):
+                    _cur_ct = int(getattr(getattr(llm_response, "usage", None), "context_tokens", 0) or 0)
+                    if _cur_ct > getattr(self, "_swe_peak_prompt_tokens", 0):
+                        self._swe_peak_prompt_tokens = _cur_ct
                 self._turn_tool_rounds += 1
                 attempt_rounds += 1
                 if any(tc.name != "recall_skill" for tc in llm_response.tool_calls):
@@ -8060,6 +8952,10 @@ class ChatSession:
                     if tc.name == "scratchpad" and isinstance(tc.input, dict):
                         fill_in_scratchpad_action(tc.input)
                 assistant_content: list[dict] = []
+                if llm_response.reasoning_content:
+                    assistant_content.append(
+                        {"type": "thinking", "thinking": llm_response.reasoning_content}
+                    )
                 if llm_response.content:
                     assistant_content.append(
                         {"type": "text", "text": llm_response.content}
@@ -8686,6 +9582,20 @@ class ChatSession:
                             "content": result_text,
                         }
                     )
+                    if (
+                        getattr(self, "_swe_mode", False)
+                        and getattr(self, "_swe_prepare_finish_summary", None)
+                        and tc.name != "prepare_finish"
+                        and (
+                            tool_ok is False
+                            or (
+                                tc.name == "bash"
+                                and self._swe_bash_state is not None
+                                and self._swe_bash_state.last_bash_rc not in (None, 0)
+                            )
+                        )
+                    ):
+                        self._swe_prepare_finish_summary = None
 
                 # ACC Layer 2 — mid-turn nudge. No-op when mode != "active"
                 # or when no new patterns fired this round. When it does
@@ -8721,6 +9631,32 @@ class ChatSession:
                 if _added is not None:
                     tool_results.append(_added)
 
+                if (
+                    getattr(self, "_swe_mode", False)
+                    and self._swe_bash_state is not None
+                    and tool_results
+                    and not getattr(self, "_swe_prepare_finish_summary", None)
+                ):
+                    from anton.core.tools.swe_bash import (
+                        SWE_BASH_TIMEOUT_NUDGE,
+                        SWE_EDIT_FILE_NUDGE,
+                        append_pacing_notes_to_tool_results,
+                    )
+
+                    _had_tool_nudge = any(
+                        isinstance(tr, dict)
+                        and isinstance(tr.get("content"), str)
+                        and (SWE_BASH_TIMEOUT_NUDGE in tr["content"] or SWE_EDIT_FILE_NUDGE in tr["content"])
+                        for tr in tool_results
+                    )
+                    _swe_notes = self._swe_bash_state.collect_pacing_notes(
+                        turn_rounds=self._turn_tool_rounds,
+                        started_monotonic=self._turn_started_monotonic,
+                        skip_streak_nudge=_had_tool_nudge,
+                    )
+                    if _swe_notes:
+                        append_pacing_notes_to_tool_results(tool_results, _swe_notes)
+
                 self._append_history({"role": "user", "content": tool_results})
                 # Every model call resends the whole history: one render
                 # screenshot in it, the newest, is enough.
@@ -8735,6 +9671,19 @@ class ChatSession:
                     _reply_persisted = True
                     break
 
+                # Andorra Code `prepare_finish` one-shot exit: deterministic checks,
+                # optional verify_command, and Adaptive Blind QA all passed, so emit the
+                # verified summary directly and exit without another full-context LLM call.
+                if getattr(self, "_swe_mode", False) and getattr(self, "_swe_prepare_finish_summary", None):
+                    _pf_reply = self._swe_prepare_finish_summary
+                    self._append_history({"role": "assistant", "content": _pf_reply})
+                    yield StreamTextDelta(text=_pf_reply)
+                    _reply_persisted = True
+                    break
+
+                if getattr(self, "_swe_mode", False):
+                    self._maybe_prune_swe_reasoning(llm_response.usage.context_tokens)
+
                 # Rebuild: a tool this round (e.g. recall_skill) may have
                 # registered new tools the follow-up must see.
                 tools = self._build_tools()
@@ -8742,6 +9691,12 @@ class ChatSession:
                     tools = without_scratchpad(tools)
                 if repeated_tools:
                     tools = without_tools(tools, repeated_tools)
+                if (
+                    getattr(self, "_swe_mode", False)
+                    and self._swe_bash_state is not None
+                    and getattr(self._swe_bash_state, "force_text_exit", False)
+                ):
+                    tools = []
 
                 # Signal that tools are done and LLM is now reasoning
                 _reasoning_t0 = _time.monotonic()
@@ -8751,7 +9706,7 @@ class ChatSession:
 
                 # Stream follow-up
                 response = None
-                async for event in self.plan_stream_with_recovery(
+                async for event in self._swe_plan_stream_with_deadline(
                     system=system, tools=tools
                 ):
                     # Capture reasoning elapsed on first text, reasoning, or
@@ -8798,7 +9753,12 @@ class ChatSession:
             # calls not run, and the model may answer that in text, which ends
             # the tool loop before its per-round check comes round again. The
             # limit cut that answer short, so it is asked about here too.
-            if _time_limit_refused_calls and not _time_limit_hit and self._time_limit_reached():
+            if (
+                not getattr(self, "_swe_prepare_finish_summary", None)
+                and _time_limit_refused_calls
+                and not _time_limit_hit
+                and self._time_limit_reached()
+            ):
                 _time_limit_refused_calls = False
                 agen = self._ask_to_continue_past_limit("time_limit", user_message)
                 try:
@@ -8865,7 +9825,8 @@ class ChatSession:
             # that ignores it. Capped so a stream of additions can't hold the
             # turn open; later ones stay unread for `take_unread_user_inputs`.
             if (
-                not _max_rounds_hit
+                not getattr(self, "_swe_prepare_finish_summary", None)
+                and not _max_rounds_hit
                 and not _spend_ceiling_hit
                 and not _time_limit_hit
                 and not self._spend_ceiling_stops_the_tool_loop()
@@ -8916,8 +9877,67 @@ class ChatSession:
                     _carried_made_page = attempt_made_page
                     continue
 
+            # --- Headless SWE pre-exit fact gate + adaptive blind QA breaker ---
+            if getattr(self, "_swe_mode", False):
+                _final_ct = int(getattr(getattr(llm_response, "usage", None), "context_tokens", 0) or 0)
+                if _final_ct > getattr(self, "_swe_peak_prompt_tokens", 0):
+                    self._swe_peak_prompt_tokens = _final_ct
+                if (
+                    not getattr(self, "_swe_prepare_finish_summary", None)
+                    and not _max_rounds_hit
+                    and not _spend_ceiling_hit
+                    and not _time_limit_hit
+                    and self._unanswered_question is None
+                ):
+                    _swe_followup = await self._run_swe_pre_exit_gates(
+                        reply=llm_response.content or "",
+                        turn_rounds=max(
+                            attempt_rounds, getattr(self, "_turn_tool_rounds", 0)
+                        ),
+                    )
+                    if _swe_followup:
+                        reply = llm_response.content or ""
+                        self._append_history(
+                            self._assistant_text_history_entry(
+                                reply, llm_response.reasoning_content
+                            )
+                        )
+                        _reply_persisted = True
+                        self._append_history({"role": "user", "content": _swe_followup})
+                        yield StreamTaskProgress(
+                            phase="continuation",
+                            message="Addressing pre-exit verification findings...",
+                        )
+                        tools = self._build_tools()
+                        response = None
+                        async for event in self.plan_stream_with_recovery(
+                            system=system, tools=tools
+                        ):
+                            yield event
+                            if isinstance(event, StreamComplete):
+                                response = event
+                        if response is None:
+                            return
+                        llm_response = response.response
+                        if self._needs_truncation_recovery(llm_response):
+                            response = None
+                            async for event in self._recover_truncated_stream(
+                                llm_response, system=system, tools=tools
+                            ):
+                                yield event
+                                if isinstance(event, StreamComplete):
+                                    response = event
+                            if response is None:
+                                return
+                            llm_response = response.response
+                        async for event in self._compact_proactively(llm_response.usage):
+                            yield event
+                        continue
+                break
+
             # --- Completion verification ---
-            # Skip when too few tool rounds were used (pure Q&A and, at the
+            # Skip in headless SWE mode (handled above),
+            # when too few tool rounds were used (pure Q&A and, at the
             # default of 2, single-round turns), when we hit the max-rounds
             # hard stop, or after an unanswered question.
             # An unattended task may ask for confirmation before using any
@@ -8940,7 +9960,9 @@ class ChatSession:
             # again — doing so is what put the rejected reply in history twice
             # on every hand-back turn (ENG-1155).
             reply = llm_response.content or ""
-            self._append_history({"role": "assistant", "content": reply})
+            self._append_history(
+                self._assistant_text_history_entry(reply, llm_response.reasoning_content)
+            )
             _reply_persisted = True
 
             if self._turn_continuations >= self._max_continuations:
@@ -9576,6 +10598,9 @@ class ChatSession:
         ):
             reply = llm_response.content or ""
             self._append_history({"role": "assistant", "content": reply})
+
+        if getattr(self, "_swe_mode", False):
+            self._cleanup_swe_workspace_guard()
 
         # Consolidation: replay scratchpad sessions to extract lessons
         if self._background_memory_active:
