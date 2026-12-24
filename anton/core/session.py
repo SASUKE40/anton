@@ -3584,6 +3584,30 @@ class ChatSession:
                     return self._swe_original_task_prompt
         return ""
 
+    def _swe_workspace_root(self):
+        """The SWE task's workspace: the bash state's starting cwd, else the session workspace."""
+        from pathlib import Path as _Path
+
+        state = getattr(self, "_swe_bash_state", None)
+        if state is not None:
+            return state.initial_cwd
+        ws_base = getattr(getattr(self, "_workspace", None), "base", None)
+        return _Path(ws_base).resolve() if ws_base else _Path.cwd().resolve()
+
+    def _swe_required_outputs(self, orig_prompt: str) -> list:
+        """Output paths the instruction names explicitly (cached per instruction text)."""
+        from anton.core.tools.swe_bash import extract_required_deliverable_paths
+
+        cached = getattr(self, "_swe_required_outputs_cache", None)
+        if cached is not None and cached[0] == orig_prompt:
+            return cached[1]
+        try:
+            paths = extract_required_deliverable_paths(orig_prompt, self._swe_workspace_root())
+        except (OSError, RuntimeError, ValueError):
+            paths = []
+        self._swe_required_outputs_cache = (orig_prompt, paths)
+        return paths
+
     async def _ensure_swe_workspace_guard(self, user_message: str = ""):
         """Lazily initialize startup workspace manifest tracking for SWE mode."""
         if not getattr(self, "_swe_mode", False):
@@ -3591,15 +3615,9 @@ class ChatSession:
         guard = getattr(self, "_swe_workspace_guard", None)
         if guard is not None:
             return guard
-        from pathlib import Path as _Path
         from anton.core.tools.swe_bash import SweWorkspaceGuard
 
-        state = getattr(self, "_swe_bash_state", None)
-        if state is not None:
-            base = state.initial_cwd
-        else:
-            ws_base = getattr(getattr(self, "_workspace", None), "base", None)
-            base = _Path(ws_base).resolve() if ws_base else _Path.cwd().resolve()
+        base = self._swe_workspace_root()
         orig_prompt = (
             user_message
             or self._extract_swe_original_task_prompt(getattr(self, "_history", []))
@@ -3713,6 +3731,9 @@ class ChatSession:
         orig_prompt = self._extract_swe_original_task_prompt(getattr(self, "_history", []))
         has_mod = bool(diff_info.get("has_changes") or diff_info.get("modified_paths"))
         peak_pt = int(getattr(self, "_swe_peak_prompt_tokens", 0) or 0)
+        # Tasks that name their output files get blind QA even on short, cheap runs:
+        # that is where a self-written check quietly restates the required format.
+        has_explicit_deliverables = bool(self._swe_required_outputs(orig_prompt))
         should_run, skip_reason = should_run_swe_qa_breaker(
             qa_runs=getattr(self, "_swe_qa_runs", 0),
             turn_rounds=turn_rounds,
@@ -3721,6 +3742,7 @@ class ChatSession:
             has_prompt=bool(orig_prompt.strip()),
             has_modified_files=has_mod,
             peak_prompt_tokens=peak_pt,
+            has_explicit_deliverables=has_explicit_deliverables,
         )
         if not should_run:
             log_swe_qa_event(
@@ -9649,10 +9671,28 @@ class ChatSession:
                         and (SWE_BASH_TIMEOUT_NUDGE in tr["content"] or SWE_EDIT_FILE_NUDGE in tr["content"])
                         for tr in tool_results
                     )
+                    # Deliverable watchdog: once per turn, ask the startup snapshot whether
+                    # anything has landed in the workspace (off the event loop: it hashes).
+                    _ws_changed = None
+                    _req_outputs: list = []
+                    if self._swe_bash_state.deliverable_watchdog_due(
+                        started_monotonic=self._turn_started_monotonic,
+                    ):
+                        _guard = getattr(self, "_swe_workspace_guard", None)
+                        if _guard is not None:
+                            try:
+                                _ws_changed = await asyncio.to_thread(_guard.has_deliverable_changes)
+                            except (OSError, RuntimeError, ValueError):
+                                _ws_changed = None
+                        _req_outputs = self._swe_required_outputs(
+                            self._extract_swe_original_task_prompt(getattr(self, "_history", []))
+                        )
                     _swe_notes = self._swe_bash_state.collect_pacing_notes(
                         turn_rounds=self._turn_tool_rounds,
                         started_monotonic=self._turn_started_monotonic,
                         skip_streak_nudge=_had_tool_nudge,
+                        workspace_changed=_ws_changed,
+                        required_outputs=[str(p) for p in _req_outputs],
                     )
                     if _swe_notes:
                         append_pacing_notes_to_tool_results(tool_results, _swe_notes)
